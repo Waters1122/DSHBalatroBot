@@ -26,6 +26,8 @@ def C(
     edition: str = "",
     seal: str = "",
     debuff: bool = False,
+    face_down: bool = False,
+    highlighted: bool = False,
 ) -> dict[str, Any]:
     return {
         "rank": rank,
@@ -34,11 +36,30 @@ def C(
         "edition": edition,
         "seal": seal,
         "debuff": debuff,
+        "face_down": face_down,
+        "highlighted": highlighted,
     }
 
 
-def J(key: str, effect: str, *, debuff: bool = False) -> dict[str, Any]:
-    return {"key": key, "effect": effect, "debuff": debuff}
+def J(
+    key: str,
+    effect: str = "",
+    *,
+    debuff: bool = False,
+    edition: str = "",
+    face_down: bool = False,
+    rarity: str | None = None,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "key": key,
+        "effect": effect,
+        "debuff": debuff,
+        "edition": edition,
+        "face_down": face_down,
+    }
+    if rarity is not None:
+        data["rarity"] = rarity
+    return data
 
 
 @pytest.mark.parametrize(
@@ -331,6 +352,15 @@ def test_build_deck_summary_counts_suits_ranks_and_nonzero_special() -> None:
     assert summary["faces"] == 2
     assert summary["aces"] == 1
     assert summary["top_ranks"] == {"7": 3, "A": 1, "K": 1}
+    assert summary["ranks"] == {
+        "A": 1,
+        "K": 1,
+        "Q": 1,
+        "7": 3,
+        "4": 1,
+        "3": 1,
+    }
+    assert list(summary["ranks"]) == ["A", "K", "Q", "7", "4", "3"]
     assert summary["special"] == {
         "blue_seal": 1,
         "glass": 1,
@@ -348,6 +378,7 @@ def test_build_deck_summary_counts_suits_ranks_and_nonzero_special() -> None:
         "faces": 0,
         "aces": 0,
         "top_ranks": {"2": 1},
+        "ranks": {"2": 1},
     }
     assert "special" not in plain
     assert build_deck_summary([]) is None
@@ -371,3 +402,853 @@ def test_parse_card_accepts_raw_gamestate_shape_and_rejects_bad_selection() -> N
         evaluate_hand([C("A", "S")], [])
     with pytest.raises(ValueError):
         evaluate_hand([C("A", "S")], [0, 0])
+
+
+def test_face_down_hand_cards_are_excluded_from_best_plays_and_held_steel() -> None:
+    visible = [
+        C("A", "S"),
+        C("K", "S"),
+        C("Q", "S"),
+        C("J", "S"),
+        C("T", "S"),
+    ]
+    hidden = [
+        C(
+            "A",
+            "S",
+            enhancement="Glass",
+            edition="Polychrome",
+            seal="Red",
+            face_down=True,
+        ),
+        C("9", "S", enhancement="Steel", seal="Red", face_down=True),
+        C("8", "C", enhancement="Stone", face_down=True),
+    ]
+    baseline = best_plays(visible, need=10)
+    mixed = best_plays(visible + hidden, need=10)
+    assert mixed == baseline
+    assert all(index < len(visible) for play in mixed for index in play.indices)
+
+    pair = [C("9", "S"), C("9", "H")]
+    hidden_steel = [C("9", "C", enhancement="Steel", seal="Red", face_down=True)]
+    assert best_plays(pair + hidden_steel, need=10) == best_plays(pair, need=10)
+    pair_play = next(p for p in best_plays(pair + hidden_steel) if p.hand == "Pair")
+    # 暗面钢铁牌既不能计入留手 ×1.5，也不能按已知点数参与任何牌型。
+    assert pair_play.est == 56
+    assert evaluate_hand(pair + hidden_steel, [0, 1]) == evaluate_hand(pair, [0, 1])
+    assert best_plays(hidden, need=10, boss_name="The Psychic") == []
+    for play in mixed:
+        assert set(play.indices) <= set(range(len(visible)))
+
+
+def test_parse_card_and_evaluate_hand_never_expose_face_down_identity() -> None:
+    raw_hidden = {
+        "key": "S_A",
+        "value": {"rank": "Ace", "suit": "Spades", "effect": "Glass Card"},
+        "modifier": {
+            "enhancement": "Glass Card",
+            "edition": "Polychrome",
+            "seal": "Red Seal",
+        },
+        "state": {"hidden": True, "debuff": True},
+    }
+    parsed = parse_card(raw_hidden, 4)
+    assert parsed == hand_eval.PlayCard(
+        index=4,
+        rank=None,
+        suit=None,
+        face_down=True,
+    )
+    direct = parse_card(
+        C(
+            "A",
+            "H",
+            enhancement="Glass",
+            edition="Polychrome",
+            seal="Red",
+            face_down=True,
+        ),
+        2,
+    )
+    assert direct.rank is None and direct.suit is None
+    assert (direct.enhancement, direct.edition, direct.seal) == ("", "", "")
+    assert direct.face_down is True and direct.debuff is False
+
+    as_play_card = parse_card(
+        hand_eval.PlayCard(
+            index=1,
+            rank="K",
+            suit="H",
+            enhancement="STEEL",
+            edition="POLYCHROME",
+            seal="RED",
+            face_down=True,
+        )
+    )
+    assert as_play_card.rank is None and as_play_card.enhancement == ""
+    assert as_play_card.face_down is True
+
+    with pytest.raises(ValueError, match="背面朝上"):
+        evaluate_hand([C("9", "S", face_down=True)], [0])
+    with pytest.raises(ValueError, match="背面朝上"):
+        evaluate_hand([C("9", "S"), C("9", "H", face_down=True)], [0, 1])
+
+
+def test_face_down_jokers_do_not_affect_estimation() -> None:
+    pair = [C("5", "S"), C("5", "H")]
+    plain = evaluate_hand(pair, [0, 1])
+    visible_xmult = J("j_cavendish", "×3 Mult")
+    boosted = evaluate_hand(pair, [0, 1], jokers=[visible_xmult])
+    assert boosted.est == plain.est * 3
+
+    hidden_joker = {
+        "key": "j_cavendish",
+        "value": {"effect": "×3 Mult"},
+        "state": {"hidden": True, "debuff": False},
+        "modifier": {"edition": "Polychrome"},
+    }
+    hidden = evaluate_hand(pair, [0, 1], jokers=[hidden_joker])
+    hidden_flag = evaluate_hand(
+        pair, [0, 1], jokers=[{"key": "j_abstract", "face_down": True, "effect": "+9 Mult"}]
+    )
+    assert hidden == plain
+    assert hidden_flag == plain
+    assert best_plays(pair + [C("A", "S", face_down=True)], jokers=[hidden_joker]) == best_plays(
+        pair, jokers=[]
+    )
+
+
+@pytest.mark.parametrize(
+    ("effect", "key", "expected"),
+    [
+        ("（当前为+50筹码）", "j_bull", (50.0, 0.0, None)),
+        ("（当前为+12倍率）", "j_joker", (0.0, 12.0, None)),
+        ("（当前为×2.5倍率）", "j_cavendish", (0.0, 0.0, 2.5)),
+        ("（当前为X2.5倍率）", "j_cavendish", (0.0, 0.0, 2.5)),
+        ("(+50 Chips)", "j_bull", (50.0, 0.0, None)),
+        ("(+12 Mult)", "j_joker", (0.0, 12.0, None)),
+        ("(+12倍率)", "j_joker", (0.0, 12.0, None)),
+        ("（当前为+1）", "j_joker", (0.0, 1.0, None)),
+        (
+            "每张打出的牌提供 +1 倍率（当前为+1）",
+            "j_unknown",
+            (0.0, 1.0, None),
+        ),
+        ("（当前为0）", "j_drivers_license", (0.0, 0.0, None)),
+        ("（当前为 5/16）", "j_drivers_license", (0.0, 0.0, None)),
+        (
+            "如果牌组中至少有16张增强牌，X3倍率（当前为 5/16）",
+            "j_drivers_license",
+            (0.0, 0.0, None),
+        ),
+        (
+            "X3 Mult if you have at least 16 Enhanced cards (Currently 5/16)",
+            "j_drivers_license",
+            (0.0, 0.0, None),
+        ),
+        (
+            "如果牌组中至少有16张增强牌，X3倍率（当前为 16/16）",
+            "j_drivers_license",
+            (0.0, 0.0, 3.0),
+        ),
+    ],
+)
+def test_parse_effect_bonus_supports_chinese_english_and_guard(
+    effect: str,
+    key: str,
+    expected: tuple[float, float, float | None],
+) -> None:
+    assert hand_eval._parse_effect_bonus(effect, key=key) == expected
+
+
+def test_chinese_bull_erosion_and_drivers_license_evaluation() -> None:
+    hand = [C("9", "S")]
+    bull = evaluate_hand(
+        hand,
+        [0],
+        jokers=[
+            J(
+                "j_bull",
+                "每持有 $1 获得 +2筹码（当前为+60筹码）",
+            )
+        ],
+    )
+    erosion = evaluate_hand(
+        hand,
+        [0],
+        jokers=[
+            J(
+                "j_erosion",
+                "牌组每少一张牌 +4倍率（当前为+12倍率）",
+            )
+        ],
+    )
+    assert bull.est == 14 + 60
+    assert erosion.est == 14 * (1 + 12)
+
+    for effect in (
+        "如果牌组中至少有16张增强牌，X3倍率（当前为0）",
+        "如果牌组中至少有16张增强牌，X3倍率（当前为 5/16）",
+    ):
+        license_eval = evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_drivers_license", effect)],
+        )
+        assert license_eval.est == 14
+
+
+def test_joker_edition_scoring_and_skips_hidden_or_debuffed_jokers() -> None:
+    hand = [C("9", "S")]
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_joker", "+4 Mult", edition="Foil")],
+        ).est
+        == (14 + 50) * 5
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_joker", "+4 Mult", edition="Holographic")],
+        ).est
+        == 14 * (1 + 4 + 10)
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_joker", "+4 Mult", edition="Polychrome")],
+        ).est
+        == int(round(14 * (1 + 4) * 1.5))
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[
+                J(
+                    "j_joker",
+                    "+4 Mult",
+                    debuff=True,
+                    edition="Polychrome",
+                )
+            ],
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[
+                J(
+                    "j_joker",
+                    "+4 Mult",
+                    face_down=True,
+                    edition="Polychrome",
+                )
+            ],
+        ).est
+        == 14
+    )
+
+
+def test_contains_main_jokers_and_blue_joker_fallback() -> None:
+    pair_fives = [C("5", "S"), C("5", "H")]
+    assert (
+        evaluate_hand(pair_fives, [0, 1], jokers=[J("j_jolly", "")]).est
+        == 20 * (2 + 8)
+    )
+    full_house = [
+        C("K", "S"),
+        C("K", "H"),
+        C("K", "C"),
+        C("9", "D"),
+        C("9", "S"),
+    ]
+    plain_fh = evaluate_hand(full_house, [0, 1, 2, 3, 4]).est
+    assert plain_fh == 88 * 4
+    # Full House 包含 Two Pair 与 Three of a Kind，但不包含 Four of a Kind。
+    assert (
+        evaluate_hand(
+            full_house, [0, 1, 2, 3, 4], jokers=[J("j_mad", "")]
+        ).est
+        == 88 * (4 + 10)
+    )
+    assert (
+        evaluate_hand(
+            full_house, [0, 1, 2, 3, 4], jokers=[J("j_clever", "")]
+        ).est
+        == (88 + 80) * 4
+    )
+    assert (
+        evaluate_hand(
+            full_house, [0, 1, 2, 3, 4], jokers=[J("j_family", "")]
+        ).est
+        == plain_fh
+    )
+    hand = [C("9", "S")]
+    assert evaluate_hand(hand, [0], jokers=[J("j_half", "")]).est == 14 * 21
+    assert (
+        evaluate_hand(
+            hand, [0], jokers=[J("j_banner", "")], discards_left=5
+        ).est
+        == 14 + 150
+    )
+    assert (
+        evaluate_hand(
+            hand, [0], jokers=[J("j_mystic_summit", "")], discards_left=0
+        ).est
+        == 14 * 16
+    )
+    assert (
+        evaluate_hand(
+            hand, [0], jokers=[J("j_mystic_summit", "")], discards_left=1
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(
+            hand, [0], jokers=[J("j_acrobat", "")], hands_left=1
+        ).est
+        == 14 * 3
+    )
+    assert (
+        evaluate_hand(
+            hand, [0], jokers=[J("j_acrobat", "")], hands_left=2
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(hand, [0], jokers=[J("j_stuntman", "")]).est
+        == 14 + 250
+    )
+    assert (
+        evaluate_hand(hand, [0], jokers=[J("j_gros_michel", "")]).est
+        == 14 * 16
+    )
+
+    # Baseball 只统计场上其他非 debuff / 非暗面 Uncommon 小丑。
+    baseball = evaluate_hand(
+        hand,
+        [0],
+        jokers=[J("j_baseball", ""), J("j_steel_joker", "")],
+    )
+    assert baseball.est == int(round(14 * 1.5))
+    hidden_uncommon = evaluate_hand(
+        hand,
+        [0],
+        jokers=[
+            J("j_baseball", ""),
+            J("j_steel_joker", "", debuff=True),
+        ],
+    )
+    assert hidden_uncommon.est == 14
+
+    # Blackboard：所有留手牌为黑桃/梅花/万能牌时 ×3。
+    blackboard_hand = [
+        C("5", "S"),
+        C("5", "H"),
+        C("7", "S"),
+        C("9", "C"),
+    ]
+    assert (
+        evaluate_hand(
+            blackboard_hand, [0, 1], jokers=[J("j_blackboard", "")]
+        ).est
+        == 20 * 2 * 3
+    )
+    blackboard_hand[3] = C("9", "H")
+    assert (
+        evaluate_hand(
+            blackboard_hand, [0, 1], jokers=[J("j_blackboard", "")]
+        ).est
+        == 20 * 2
+    )
+    blackboard_hand[3] = C("9", "C", face_down=True)
+    assert (
+        evaluate_hand(
+            blackboard_hand, [0, 1], jokers=[J("j_blackboard", "")]
+        ).est
+        == 20 * 2
+    )
+
+    # Blue Joker：effect 已给当前筹码时不叠加 deck_size；否则用 deck_size*2。
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_blue_joker", "")],
+            deck_size=40,
+        ).est
+        == 14 + 80
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_blue_joker", "+88 Chips")],
+            deck_size=40,
+        ).est
+        == 14 + 88
+    )
+
+
+def test_retriggers_splash_and_per_card_jokers() -> None:
+    single_three = evaluate_hand(
+        [C("3", "S")],
+        [0],
+        jokers=[J("j_hanging_chad", ""), J("j_hack", "")],
+    )
+    assert single_three.est == 5 + 3 * 4
+
+    single_king = evaluate_hand(
+        [C("K", "S")], [0], jokers=[J("j_sock_and_buskin", "")]
+    )
+    assert single_king.est == 5 + 10 * 2
+
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[J("j_dusk", "")],
+            hands_left=1,
+        ).est
+        == 5 + 9 * 2
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")], [0], jokers=[J("j_selzer", "")]
+        ).est
+        == 5 + 9 * 2
+    )
+
+    pair_with_kicker = [C("9", "S"), C("9", "H"), C("K", "C")]
+    assert evaluate_hand(pair_with_kicker, [0, 1, 2]).est == 28 * 2
+    assert (
+        evaluate_hand(
+            pair_with_kicker,
+            [0, 1, 2],
+            jokers=[J("j_splash", "")],
+        ).est
+        == 38 * 2
+    )
+
+    wild = evaluate_hand(
+        [C("9", "S", enhancement="WILD")],
+        [0],
+        jokers=[
+            J("j_greedy_joker", ""),
+            J("j_lusty_joker", ""),
+            J("j_wrathful_joker", ""),
+            J("j_gluttenous_joker", ""),
+        ],
+    )
+    assert wild.est == 14 * (1 + 12)
+
+    def check(card: dict[str, Any], joker_key: str, expected: int) -> None:
+        result = evaluate_hand(
+            [card], [0], jokers=[J(joker_key, "")]
+        )
+        assert result.est == expected
+
+    for card, joker_key, expected in [
+        (C("9", "S"), "j_arrowhead", 64),
+        (C("9", "C"), "j_onyx_agate", 112),
+        (C("K", "S"), "j_scary_face", 45),
+        (C("K", "S"), "j_smiley", 90),
+        (C("K", "S"), "j_photograph", 30),
+        (C("A", "S"), "j_scholar", 180),
+        (C("4", "S"), "j_even_steven", 45),
+        (C("3", "S"), "j_odd_todd", 39),
+        (C("5", "S"), "j_fibonacci", 90),
+        (C("T", "S"), "j_walkie_talkie", 125),
+    ]:
+        check(card, joker_key, expected)
+
+    pair_kings = [C("K", "S"), C("K", "H")]
+    assert (
+        evaluate_hand(
+            pair_kings,
+            [0, 1],
+            jokers=[J("j_photograph", "")],
+        ).est
+        == 30 * 4
+    )
+
+
+def test_held_mime_baron_and_shoot_the_moon() -> None:
+    pair = [C("5", "S"), C("5", "H")]
+    assert (
+        evaluate_hand(
+            pair + [C("K", "C")],
+            [0, 1],
+            jokers=[J("j_baron", "")],
+        ).est
+        == int(round(20 * 2 * 1.5))
+    )
+    assert (
+        evaluate_hand(
+            pair + [C("K", "C")],
+            [0, 1],
+            jokers=[J("j_baron", ""), J("j_mime", "")],
+        ).est
+        == int(round(20 * 2 * 1.5 * 1.5))
+    )
+    assert (
+        evaluate_hand(
+            pair + [C("Q", "C")],
+            [0, 1],
+            jokers=[J("j_shoot_the_moon", "")],
+        ).est
+        == 20 * (2 + 13)
+    )
+    assert (
+        evaluate_hand(
+            pair + [C("Q", "C")],
+            [0, 1],
+            jokers=[J("j_shoot_the_moon", ""), J("j_mime", "")],
+        ).est
+        == 20 * (2 + 26)
+    )
+    assert (
+        evaluate_hand(
+            pair + [C("8", "C", enhancement="STEEL")],
+            [0, 1],
+            jokers=[J("j_mime", "")],
+        ).est
+        == int(round(20 * 2 * 1.5 * 1.5))
+    )
+
+
+def test_copy_jokers_chain_and_cycle_protection() -> None:
+    hand = [C("9", "S")]
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_blueprint", ""), J("j_hanging_chad", "")],
+        ).est
+        == 5 + 9 * 5
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_blueprint", ""), J("j_arrowhead", "")],
+        ).est
+        == 14 + 100
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_joker", "+4 Mult"), J("j_brainstorm", "")],
+        ).est
+        == 14 * (1 + 8)
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[
+                J("j_blueprint", ""),
+                J("j_abstract", "+3 Mult for each Joker card (+9 Mult)"),
+            ],
+        ).est
+        == 14 * (1 + 18)
+    )
+    # 循环复制（Blueprint <-> Brainstorm）必须安全失效而不是无限递归。
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_blueprint", ""), J("j_brainstorm", "")],
+        ).est
+        == 14
+    )
+    # Blueprint 链式复制右侧 Blueprint，最终三张牌都复制同一张小丑。
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[
+                J("j_blueprint", ""),
+                J("j_blueprint", ""),
+                J("j_joker", "+4 Mult"),
+            ],
+        ).est
+        == 14 * (1 + 12)
+    )
+
+
+def test_boss_flint_eye_mouth_and_hand_base_score_priority() -> None:
+    pair = [C("5", "S"), C("5", "H")]
+    assert evaluate_hand(pair, [0, 1]).est == 40
+    assert (
+        evaluate_hand(
+            pair,
+            [0, 1],
+            hand_base_scores={"Pair": (100, 5)},
+        ).est
+        == (100 + 5 + 5) * 5
+    )
+    assert (
+        evaluate_hand(
+            pair,
+            [0, 1],
+            hand_base_scores={"Pair": (0, 0)},
+        ).est
+        == 40
+    )
+
+    assert evaluate_hand(pair, [0, 1], boss_name="The Flint").est == 15
+    assert (
+        evaluate_hand(
+            pair,
+            [0, 1],
+            boss_name="The Flint",
+            hand_base_scores={"Pair": (5, 1)},
+        ).est
+        == 15
+    )
+    assert (
+        evaluate_hand(
+            pair,
+            [0, 1],
+            boss_name="The Flint",
+            hand_base_scores={"Pair": (10, 2)},
+        ).est
+        == 15
+    )
+
+    hand = [C("9", "S")]
+    eye_blocked = evaluate_hand(
+        hand,
+        [0],
+        boss_name="The Eye",
+        played_this_round={"High Card": 1},
+    )
+    assert eye_blocked.est == 0 and eye_blocked.clears is False
+    assert eye_blocked.note is not None and "The Eye 禁止重复牌型" in eye_blocked.note
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            boss_name="The Eye",
+            played_this_round={"Pair": 1},
+        ).est
+        == 14
+    )
+
+    mouth_blocked = evaluate_hand(
+        hand,
+        [0],
+        boss_name="The Mouth",
+        played_this_round={"Pair": 1},
+    )
+    assert mouth_blocked.est == 0 and mouth_blocked.clears is False
+    assert (
+        mouth_blocked.note is not None
+        and "The Mouth 只能打出本回合首个牌型" in mouth_blocked.note
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            boss_name="The Mouth",
+            played_this_round={"High Card": 1},
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            boss_name="The Mouth",
+            played_this_round={"Pair": 0},
+        ).est
+        == 14
+    )
+
+
+def test_highlighted_cards_forced_into_best_plays() -> None:
+    hand = [
+        C("K", "H"),
+        C("Q", "S"),
+        C("7", "C", highlighted=True),
+        C("2", "D"),
+    ]
+    plays = best_plays(hand, need=10)
+    assert plays
+    assert all(2 in play.indices for play in plays)
+    assert all(
+        play.est >= 0 for play in plays
+    )
+
+    hidden_forced = [
+        C("9", "S"),
+        C("A", "S", face_down=True, highlighted=True),
+    ]
+    assert best_plays(hidden_forced, need=10) == []
+
+
+def test_reorder_hint_note_for_hanging_chad_and_photograph() -> None:
+    chad_hand = [
+        C("9", "S"),
+        C("9", "H"),
+        C("K", "C", enhancement="BONUS"),
+        C("K", "D"),
+    ]
+    plays = best_plays(chad_hand, jokers=[J("j_hanging_chad", "")])
+    two_pair = next(play for play in plays if play.hand == "Two Pair")
+    assert two_pair.est == 212
+    assert two_pair.note is not None
+    assert "把 [2] 放最左估分可达 ~336" in two_pair.note
+
+    photo_hand = [C("K", "S"), C("K", "H", enhancement="MULT")]
+    photo_plays = best_plays(
+        photo_hand, jokers=[J("j_photograph", "")]
+    )
+    pair_play = next(play for play in photo_plays if play.hand == "Pair")
+    assert pair_play.est == 240
+    assert pair_play.note is not None
+    assert "把 [1] 放最左估分可达 ~360" in pair_play.note
+
+
+def test_real_snapshot_ante1_plasma_flush() -> None:
+    hand = [
+        C("K", "H"),
+        C("Q", "H"),
+        C("T", "H"),
+        C("9", "H"),
+        C("6", "H"),
+    ]
+    result = evaluate_hand(hand, [0, 1, 2, 3, 4], deck="PLASMA", need=300)
+    assert result.hand == "Flush"
+    assert result.est == 1764
+    assert result.clears is True
+
+    plays = best_plays(hand, deck="PLASMA", need=300)
+    flush_play = next(play for play in plays if play.hand == "Flush")
+    assert flush_play.est == 1764
+    assert flush_play.clears is True
+
+
+def test_real_snapshot_ante2_goad_plasma_two_pair() -> None:
+    hand = [
+        C("8", "S", debuff=True),
+        C("8", "H"),
+        C("6", "C"),
+        C("6", "D"),
+    ]
+    jokers = [J("j_clever", "Two Pair gives +80 Chips")]
+    result = evaluate_hand(
+        hand,
+        [0, 1, 2, 3],
+        jokers=jokers,
+        hand_levels={"Two Pair": 2},
+        need=1800,
+        boss_name="The Goad",
+        deck="PLASMA",
+    )
+    assert result.hand == "Two Pair"
+    assert result.est == 5041
+    assert result.clears is True
+
+
+def _fish_jokers() -> list[dict[str, Any]]:
+    return [
+        J("j_clever", "Two Pair gives +80 Chips"),
+        J("j_banner", "+30 Chips for each remaining discard"),
+        J("j_hanging_chad", "Retrigger first played card used in scoring"),
+        J("j_splash", "Every played card counts in scoring"),
+        J("j_bull", "每持有 $1 获得 +2筹码（当前为+60筹码）"),
+    ]
+
+
+def test_real_snapshot_ante7_fish_plasma_two_pair_beats_pair() -> None:
+    hand = [
+        C("7", "C", enhancement="BONUS", seal="RED"),
+        C("7", "C"),
+        C("T", "S"),
+        C("T", "S"),
+    ]
+    result = evaluate_hand(
+        hand,
+        [0, 1, 2, 3],
+        jokers=_fish_jokers(),
+        hand_levels={"Two Pair": 4},
+        need=60000,
+        boss_name="The Fish",
+        deck="PLASMA",
+        discards_left=5,
+    )
+    assert result.hand == "Two Pair"
+    assert result.est == 75625
+    assert result.clears is True
+
+    plays = best_plays(
+        hand,
+        jokers=_fish_jokers(),
+        hand_levels={"Two Pair": 4},
+        need=60000,
+        boss_name="The Fish",
+        deck="PLASMA",
+        discards_left=5,
+    )
+    hands = [play.hand for play in plays]
+    assert "Two Pair" in hands and "Pair" in hands
+    assert hands.index("Two Pair") < hands.index("Pair")
+    assert plays[0].hand == "Two Pair" and plays[0].est == 75625
+
+
+def test_real_snapshot_ante7_fish_plasma_full_house() -> None:
+    hand = [
+        C("K", "C"),
+        C("K", "H", enhancement="MULT"),
+        C("9", "S", enhancement="MULT"),
+        C("9", "C", enhancement="MULT"),
+        C("9", "D"),
+    ]
+    result = evaluate_hand(
+        hand,
+        [0, 1, 2, 3, 4],
+        jokers=_fish_jokers(),
+        hand_levels={"Full House": 5},
+        need=60000,
+        boss_name="The Fish",
+        deck="PLASMA",
+        discards_left=5,
+    )
+    assert result.hand == "Full House"
+    assert result.est == 67600
+    assert result.clears is True
+
+
+def test_real_snapshot_ante8_blueprint_arrowhead_half_wrathful_plasma() -> None:
+    hand = [C("8", "S"), C("8", "S")]
+    jokers = [
+        J("j_blueprint", "Copies Joker to the right"),
+        J("j_arrowhead", "+50 Chips for each Spade card scored"),
+        J("j_half", "+20 Mult if played hand contains 3 or fewer cards"),
+        J(
+            "j_wrathful_joker",
+            "Played cards with Spade suit give +3 Mult when scored",
+        ),
+    ]
+    result = evaluate_hand(
+        hand,
+        [0, 1],
+        jokers=jokers,
+        deck="PLASMA",
+        need=1,
+    )
+    # Pair Lv1 (10,2) + 两张 8S 的筹码 16 = 26；
+    # 两张 8S 各触发两次 Arrowhead = +200 筹码，各触发一次 Wrathful = +6 倍率，
+    # 再加 Half +20 倍率；Plasma floor((226+28)/2)=127，127²=16129。
+    assert result.est == 16129
+    assert result.clears is True

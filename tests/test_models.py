@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -330,6 +331,8 @@ def _raw_play_card(
     edition: str | None = None,
     seal: str | None = None,
     debuff: bool = False,
+    hidden: bool = False,
+    highlight: bool = False,
 ) -> dict[str, Any]:
     return {
         "id": 0,
@@ -342,19 +345,33 @@ def _raw_play_card(
             "edition": edition,
             "seal": seal,
         },
-        "state": {"debuff": debuff},
+        "state": {
+            "debuff": debuff,
+            "hidden": hidden,
+            "highlight": highlight,
+        },
         "cost": {},
     }
 
 
-def _raw_joker(key: str) -> dict[str, Any]:
+def _raw_joker(
+    key: str,
+    *,
+    hidden: bool = False,
+    effect: str = "",
+    label: str | None = None,
+    edition: str | None = None,
+    sell: int = 2,
+) -> dict[str, Any]:
     return {
         "id": 0,
         "key": key,
         "set": "JOKER",
-        "label": key,
-        "value": {"effect": ""},
-        "cost": {"sell": 2},
+        "label": key if label is None else label,
+        "value": {"effect": effect},
+        "modifier": {"edition": edition} if edition else {},
+        "state": {"hidden": hidden},
+        "cost": {"sell": sell},
     }
 
 
@@ -362,11 +379,16 @@ def _selecting_view(
     hand: list[dict[str, Any]],
     *,
     joker_keys: list[str] | None = None,
+    joker_cards: list[dict[str, Any]] | None = None,
     blinds: dict[str, dict[str, Any]] | None = None,
     ante_num: int = 1,
     money: int = 10,
 ) -> StateView:
-    jokers = [_raw_joker(key) for key in (joker_keys or [])]
+    jokers = (
+        joker_cards
+        if joker_cards is not None
+        else [_raw_joker(key) for key in (joker_keys or [])]
+    )
     return StateView.from_raw(
         {
             "state": "SELECTING_HAND",
@@ -433,6 +455,14 @@ def test_state_view_exposes_best_plays_and_compact_deck_summary() -> None:
     assert summary["wild"] == 1
     assert summary["aces"] == 1
     assert summary["faces"] == 2
+    assert summary["ranks"] == {
+        "A": 1,
+        "K": 1,
+        "Q": 1,
+        "7": 2,
+        "4": 1,
+    }
+    assert list(summary["ranks"]) == ["A", "K", "Q", "7", "4"]
     assert "special" in summary
     assert summary["special"]["glass"] == 1
     assert summary["special"]["red_seal"] == 1
@@ -608,4 +638,922 @@ def test_selecting_hand_first_trigger_joker_reorder_alert(
     without_joker = _selecting_view([_raw_play_card("King", "Spades")], joker_keys=[])
     assert not any(
         "reorder_hand" in alert for alert in (without_joker.alerts or [])
+    )
+
+
+def test_face_down_hand_and_joker_views_are_redacted() -> None:
+    hidden_hand = _raw_play_card(
+        "Ace",
+        "Spades",
+        enhancement="Glass Card",
+        edition="Polychrome",
+        seal="Red Seal",
+        debuff=True,
+        hidden=True,
+    )
+    hidden_joker = _raw_joker(
+        "j_cavendish",
+        hidden=True,
+        effect="×3 Mult",
+        label="Cavendish",
+        edition="Polychrome",
+        sell=9,
+    )
+    view = _selecting_view(
+        [_raw_play_card("9", "Hearts"), hidden_hand],
+        joker_cards=[_raw_joker("j_abstract"), hidden_joker],
+    )
+    data = view.to_dict()
+
+    assert data["hand"][1] == {
+        "i": 1,
+        "rank": "?",
+        "suit": "?",
+        "face_down": True,
+    }
+    assert data["jokers"][1] == {
+        "i": 1,
+        "name": "Face-down Joker",
+        "face_down": True,
+    }
+    assert "face_down" not in data["hand"][0]
+    assert "face_down" not in data["jokers"][0]
+    assert data["jokers"][0]["key"] == "j_abstract"
+
+    serialized = json.dumps(data, ensure_ascii=False)
+    for forbidden in (
+        "Ace",
+        "Spades",
+        "Glass",
+        "Polychrome",
+        "Red Seal",
+        "Cavendish",
+        "j_cavendish",
+        "×3 Mult",
+        "raw_Ace_Spades",
+    ):
+        assert forbidden not in serialized
+
+    assert view.best_plays is not None
+    assert all(
+        index == 0
+        for play in view.best_plays
+        for index in play.indices
+    )
+    assert view.alerts is not None
+    assert any(
+        "公平模式" in alert
+        and "当前含 2 张背面朝上暗牌" in alert
+        and "估分仅基于明牌" in alert
+        for alert in view.alerts
+    )
+
+
+def test_swapping_hidden_identities_never_changes_state_view() -> None:
+    visible_hand = [
+        _raw_play_card("9", "Spades"),
+        _raw_play_card("9", "Hearts"),
+        _raw_play_card("8", "Clubs"),
+    ]
+    hand_a = [
+        visible_hand[0],
+        _raw_play_card(
+            "Ace",
+            "Spades",
+            enhancement="Glass Card",
+            edition="Polychrome",
+            seal="Red Seal",
+            hidden=True,
+        ),
+        visible_hand[1],
+        visible_hand[2],
+    ]
+    hand_b = [
+        visible_hand[0],
+        _raw_play_card("2", "Diamonds", enhancement="Steel Card", hidden=True),
+        visible_hand[1],
+        visible_hand[2],
+    ]
+    joker_a = _raw_joker(
+        "j_cavendish", hidden=True, effect="×3 Mult", edition="Polychrome"
+    )
+    joker_b = _raw_joker(
+        "j_photograph", hidden=True, effect="Retrigger first face card", sell=8
+    )
+    view_a = _selecting_view(
+        hand_a,
+        joker_cards=[_raw_joker("j_abstract"), joker_a],
+    )
+    view_b = _selecting_view(
+        hand_b,
+        joker_cards=[_raw_joker("j_abstract"), joker_b],
+    )
+    assert view_a.to_dict() == view_b.to_dict()
+    assert json.dumps(view_a.to_dict(), sort_keys=True) == json.dumps(
+        view_b.to_dict(), sort_keys=True
+    )
+
+
+def test_face_down_cards_skip_reorder_alert_and_all_hidden_best_plays() -> None:
+    boss_blinds = {
+        "boss": {
+            "type": "BOSS",
+            "status": "CURRENT",
+            "name": "The Psychic",
+            "effect": "Must play 5 cards",
+            "score": 600,
+        }
+    }
+    hidden_glass = _raw_play_card(
+        "Ace",
+        "Spades",
+        enhancement="Glass Card",
+        edition="Polychrome",
+        seal="Red Seal",
+        hidden=True,
+    )
+    mixed = _selecting_view(
+        [_raw_play_card("2", "Hearts"), hidden_glass],
+        joker_keys=["j_hanging_chad"],
+        blinds=boss_blinds,
+    )
+    mixed_alerts = mixed.alerts or []
+    assert mixed_alerts[0].startswith("Boss 限制:")
+    assert mixed_alerts[1].startswith("公平模式: 当前含 1 张")
+    assert "估分仅基于明牌" in mixed_alerts[1]
+    assert not any("reorder_hand" in alert for alert in mixed_alerts)
+
+    control = _selecting_view(
+        [
+            _raw_play_card("2", "Hearts"),
+            _raw_play_card(
+                "Ace", "Spades", enhancement="Glass Card"
+            ),
+        ],
+        joker_keys=["j_hanging_chad"],
+        blinds=boss_blinds,
+    )
+    assert any("reorder_hand" in alert for alert in (control.alerts or []))
+
+    all_hidden = _selecting_view(
+        [
+            hidden_glass,
+            _raw_play_card(
+                "King", "Hearts", enhancement="Steel Card", hidden=True
+            ),
+        ],
+        joker_keys=["j_hanging_chad"],
+        blinds=boss_blinds,
+    )
+    assert all_hidden.best_plays == []
+    dumped = all_hidden.to_dict()
+    assert dumped.get("best_plays") == []
+    hidden_alerts = all_hidden.alerts or []
+    assert hidden_alerts[0].startswith("Boss 限制:")
+    assert "当前含 2 张背面朝上暗牌" in hidden_alerts[1]
+    assert not any("reorder_hand" in alert for alert in hidden_alerts)
+
+    # 连依赖首张计分牌的小丑本人被翻面时，也不能借提醒暴露身份。
+    hidden_joker_view = _selecting_view(
+        [_raw_play_card("King", "Spades")],
+        joker_cards=[_raw_joker("j_photograph", hidden=True)],
+    )
+    assert not any(
+        "reorder_hand" in alert for alert in (hidden_joker_view.alerts or [])
+    )
+
+
+def test_face_down_jokers_suppress_identity_alerts() -> None:
+    hidden_joker = _raw_joker(
+        "j_cavendish", hidden=True, effect="×3 Mult", edition="Polychrome"
+    )
+
+    # 中后期商店里存在翻面小丑时，不能判断“缺少 ×Mult 乘区”。
+    def shop_alerts(cards: list[dict[str, Any]]) -> list[str]:
+        return StateView.from_raw(
+            {
+                "state": "SHOP",
+                "ante_num": 4,
+                "money": 30,
+                "jokers": {
+                    "count": len(cards),
+                    "limit": 5,
+                    "cards": cards,
+                },
+            }
+        ).alerts or []
+
+    assert any("缺少 ×Mult 乘区" in alert for alert in shop_alerts([]))
+    hidden_shop_alerts = shop_alerts([hidden_joker])
+    assert any("当前含 1 张背面朝上暗牌" in alert for alert in hidden_shop_alerts)
+    assert not any("缺少 ×Mult 乘区" in alert for alert in hidden_shop_alerts)
+
+    # 小丑站位提醒：有翻面小丑时整段跳过，即使其中夹着可见的 +Mult。
+    order_hidden = _selecting_view(
+        [_raw_play_card("2", "Hearts")],
+        joker_cards=[hidden_joker, _raw_joker("j_abstract")],
+    )
+    assert not any(
+        "小丑站位" in alert for alert in (order_hidden.alerts or [])
+    )
+    order_visible = _selecting_view(
+        [_raw_play_card("2", "Hearts")],
+        joker_cards=[_raw_joker("j_cavendish"), _raw_joker("j_abstract")],
+    )
+    assert any("小丑站位" in alert for alert in (order_visible.alerts or []))
+
+    # 棒球卡计数会因暗面 Uncommon 是否计入而泄漏，因此有暗面小丑时不提示。
+    def baseball_alerts(second_joker: dict[str, Any]) -> list[str]:
+        return StateView.from_raw(
+            {
+                "state": "SELECTING_HAND",
+                "ante_num": 2,
+                "money": 10,
+                "jokers": {
+                    "count": 2,
+                    "limit": 5,
+                    "cards": [_raw_joker("j_baseball"), second_joker],
+                },
+            }
+        ).alerts or []
+
+    visible_baseball = baseball_alerts(_raw_joker("j_steel_joker"))
+    assert any("棒球卡: 当前罕见小丑: 1 张" in alert for alert in visible_baseball)
+    hidden_baseball = baseball_alerts(
+        _raw_joker("j_steel_joker", hidden=True)
+    )
+    assert not any("棒球卡" in alert for alert in hidden_baseball)
+    assert any("当前含 1 张背面朝上暗牌" in alert for alert in hidden_baseball)
+
+
+def test_highlighted_hand_cards_and_cerulean_bell_alert() -> None:
+    blinds = {
+        "boss": {
+            "type": "BOSS",
+            "status": "CURRENT",
+            "name": "Cerulean Bell",
+            "effect": "Forces 1 card to always be selected",
+            "score": 600,
+        }
+    }
+    hidden_ace = _raw_play_card(
+        "Ace",
+        "Spades",
+        enhancement="Glass Card",
+        edition="Polychrome",
+        seal="Red Seal",
+        hidden=True,
+        highlight=True,
+    )
+    view = _selecting_view(
+        [
+            _raw_play_card("King", "Hearts", highlight=True),
+            _raw_play_card("7", "Clubs"),
+            hidden_ace,
+        ],
+        blinds=blinds,
+    )
+    data = view.to_dict()
+    assert data["hand"][0]["highlighted"] is True
+    assert "highlighted" not in data["hand"][1]
+    assert data["hand"][2] == {
+        "i": 2,
+        "rank": "?",
+        "suit": "?",
+        "face_down": True,
+        "highlighted": True,
+    }
+    serialized_hidden = json.dumps(data["hand"][2], ensure_ascii=False)
+    for forbidden in ("Ace", "Spades", "Glass", "Polychrome", "Red Seal"):
+        assert forbidden not in serialized_hidden
+
+    alerts = view.alerts or []
+    assert alerts[0].startswith("Boss 限制: Cerulean Bell")
+    assert "强制选中 1 张手牌" in alerts[0]
+    assert alerts[1].startswith("强制选中: 手牌 [0, 2]")
+    assert "高亮/强制选中" in alerts[1]
+    assert "注意避免误弃核心牌" in alerts[1]
+
+    # 非 Boss 回合也提示高亮状态，且只有一张时索引格式为 [0]。
+    plain = _selecting_view([_raw_play_card("Ace", "Hearts", highlight=True)])
+    assert plain.alerts == [
+        "强制选中: 手牌 [0] 当前处于高亮/强制选中状态，"
+        "出牌或弃牌都会强制带入，注意避免误弃核心牌"
+    ]
+
+
+def test_game_over_loss_never_reports_won_true() -> None:
+    loss_raw = RawGameState.model_validate(
+        {
+            "state": "GAME_OVER",
+            "ante_num": 8,
+            "won": True,
+            "round": {"chips": 93071, "hands_left": 0},
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "CURRENT",
+                    "name": "The Wall",
+                    "score": 200000,
+                }
+            },
+        }
+    )
+    loss_view = StateView.from_raw(loss_raw)
+    assert loss_view.current_blind == "boss"
+    assert loss_view.blind_target == 200000
+    assert loss_view.won is False
+    assert loss_view.to_dict()["won"] is False
+
+    win_view = StateView.from_raw(
+        RawGameState.model_validate(
+            {
+                "state": "GAME_OVER",
+                "ante_num": 8,
+                "won": True,
+                "round": {"chips": 200000, "hands_left": 0},
+                "blinds": {
+                    "boss": {
+                        "type": "BOSS",
+                        "status": "CURRENT",
+                        "name": "The Wall",
+                        "score": 200000,
+                    }
+                },
+            }
+        )
+    )
+    assert win_view.won is True
+    assert win_view.to_dict()["won"] is True
+
+    in_progress = StateView.from_raw(
+        RawGameState.model_validate(
+            {
+                "state": "SELECTING_HAND",
+                "round": {"chips": 0},
+                "blinds": {
+                    "small": {
+                        "type": "SMALL",
+                        "status": "CURRENT",
+                        "score": 300,
+                    }
+                },
+            }
+        )
+    )
+    assert in_progress.won is None
+    assert "won" not in in_progress.to_dict()
+
+
+def test_used_vouchers_and_hand_stats_projection() -> None:
+    raw = RawGameState.model_validate(
+        {
+            "state": "SHOP",
+            "used_vouchers": {
+                "v_overstock": {"level": 1},
+                "v_blank": None,
+                "v_grabber": True,
+            },
+            "hands": {
+                "High Card": {
+                    "order": 1,
+                    "level": 1,
+                    "chips": 5,
+                    "mult": 1,
+                    "played": 7,
+                    "played_this_round": 0,
+                },
+                "Pair": {
+                    "order": 2,
+                    "level": 3,
+                    "chips": 40,
+                    "mult": 4,
+                    "played": 2,
+                    "played_this_round": 0,
+                },
+                "Flush": {
+                    "order": 3,
+                    "level": 1,
+                    "chips": 35,
+                    "mult": 4,
+                    "played": 1,
+                    "played_this_round": 2,
+                },
+                "Straight": {
+                    "order": 4,
+                    "level": 1,
+                    "chips": 30,
+                    "mult": 4,
+                    "played": 0,
+                    "played_this_round": 0,
+                },
+            },
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "UPCOMING",
+                    "name": "The Hook",
+                    "score": 600,
+                }
+            },
+        }
+    )
+    view = StateView.from_raw(raw)
+    assert view.used_vouchers == ["v_blank", "v_grabber", "v_overstock"]
+    assert view.hand_levels == {"Pair": 3}
+    assert view.hand_stats is not None
+    assert set(view.hand_stats) == {"Pair", "Flush"}
+    pair = view.hand_stats["Pair"]
+    assert (pair.level, pair.chips, pair.mult, pair.played) == (3, 40, 4, 2)
+    assert view.hand_stats["Flush"].played_this_round == 2
+    dumped = view.to_dict()
+    assert dumped["used_vouchers"] == [
+        "v_blank",
+        "v_grabber",
+        "v_overstock",
+    ]
+    assert dumped["hand_stats"]["Pair"] == {
+        "level": 3,
+        "chips": 40,
+        "mult": 4,
+        "played": 2,
+        "played_this_round": 0,
+    }
+
+    # 空 used_vouchers 省略；无命中 hand_stats 时也省略。
+    empty = StateView.from_raw(RawGameState(state="SHOP"))
+    assert empty.used_vouchers is None
+    assert empty.hand_stats is None
+    assert "used_vouchers" not in empty.to_dict()
+    assert "hand_stats" not in empty.to_dict()
+
+    # The Ox：收录 played > 0 的最常用牌型。
+    ox_raw = RawGameState.model_validate(
+        {
+            "state": "SELECTING_HAND",
+            "hands": {
+                "High Card": {"played": 7},
+                "Pair": {"played": 0},
+                "Flush": {"played": 0, "played_this_round": 1},
+            },
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "UPCOMING",
+                    "name": "The Ox",
+                    "score": 600,
+                }
+            },
+        }
+    )
+    ox_view = StateView.from_raw(ox_raw)
+    assert ox_view.hand_stats is not None
+    assert set(ox_view.hand_stats) == {"High Card", "Flush"}
+
+    # The Eye / The Mouth：收录全部牌型，便于选牌型。
+    eye_raw = RawGameState.model_validate(
+        {
+            "state": "SELECTING_HAND",
+            "hands": {
+                "High Card": {"played": 0},
+                "Pair": {"played": 0},
+                "Straight": {"played": 0},
+            },
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "CURRENT",
+                    "name": "The Eye",
+                    "score": 600,
+                }
+            },
+        }
+    )
+    eye_view = StateView.from_raw(eye_raw)
+    assert eye_view.hand_stats is not None
+    assert set(eye_view.hand_stats) == {"High Card", "Pair", "Straight"}
+
+
+@pytest.mark.parametrize(
+    ("tag_name", "expected"),
+    [
+        ("Buffoon Tag", True),
+        ("Top-up Tag", True),
+        ("Uncommon Tag", True),
+        ("Charm Tag", False),
+        ("", False),
+    ],
+)
+def test_blind_select_full_joker_slot_tag_warning(
+    tag_name: str, expected: bool
+) -> None:
+    jokers = [_raw_joker("j_joker") for _ in range(5)]
+    view = StateView.from_raw(
+        {
+            "state": "BLIND_SELECT",
+            "blinds": {
+                "small": {
+                    "type": "SMALL_BLIND",
+                    "status": "SELECT",
+                    "name": "Small Blind",
+                    "score": 300,
+                    "tag_name": tag_name,
+                },
+                "big": {
+                    "type": "BIG_BLIND",
+                    "status": "UPCOMING",
+                    "name": "Big Blind",
+                    "score": 450,
+                },
+                "boss": {
+                    "type": "BOSS_BLIND",
+                    "status": "UPCOMING",
+                    "name": "The Hook",
+                    "score": 600,
+                },
+            },
+            "jokers": {"count": 5, "limit": 5, "cards": jokers},
+        }
+    )
+    assert view.current_blind == "small"
+    alerts = view.alerts or []
+    warning_hit = any(
+        "满槽预警" in alert and "开包阶段无法卖小丑" in alert
+        for alert in alerts
+    )
+    assert warning_hit is expected
+    if expected:
+        assert any(tag_name in alert for alert in alerts)
+        assert all("满槽跳过会受限" in alert for alert in alerts if "满槽预警" in alert)
+
+    # 未满槽时不提示。
+    not_full = StateView.from_raw(
+        {
+            "state": "BLIND_SELECT",
+            "blinds": {
+                "small": {
+                    "type": "SMALL_BLIND",
+                    "status": "SELECT",
+                    "name": "Small Blind",
+                    "score": 300,
+                    "tag_name": "Buffoon Tag",
+                }
+            },
+            "jokers": {
+                "count": 4,
+                "limit": 5,
+                "cards": jokers[:4],
+            },
+        }
+    )
+    assert not any(
+        "满槽预警" in alert for alert in (not_full.alerts or [])
+    )
+
+
+def test_selecting_hand_best_plays_forwards_plasma_and_raw_hand_data() -> None:
+    plasma_view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "deck": "PLASMA",
+            "round": {
+                "chips": 0,
+                "hands_left": 4,
+                "discards_left": 3,
+            },
+            "blinds": {
+                "small": {
+                    "type": "SMALL",
+                    "status": "CURRENT",
+                    "name": "Small Blind",
+                    "score": 300,
+                }
+            },
+            "hand": {
+                "count": 5,
+                "limit": 8,
+                "cards": [
+                    _raw_play_card("King", "Hearts"),
+                    _raw_play_card("Queen", "Hearts"),
+                    _raw_play_card("T", "Hearts"),
+                    _raw_play_card("9", "Hearts"),
+                    _raw_play_card("6", "Hearts"),
+                ],
+            },
+            "hands": {
+                "Flush": {
+                    "order": 5,
+                    "level": 1,
+                    "chips": 35,
+                    "mult": 4,
+                    "played": 0,
+                    "played_this_round": 0,
+                }
+            },
+        }
+    )
+    assert plasma_view.best_plays is not None
+    flush = next(
+        play for play in plasma_view.best_plays if play.hand == "Flush"
+    )
+    assert flush.est == 1764
+    assert flush.clears is True
+
+    custom_base = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 3},
+            "hand": {
+                "count": 2,
+                "limit": 8,
+                "cards": [
+                    _raw_play_card("9", "Spades"),
+                    _raw_play_card("9", "Hearts"),
+                ],
+            },
+            "hands": {
+                "Pair": {
+                    "level": 1,
+                    "chips": 100,
+                    "mult": 5,
+                    "played": 0,
+                    "played_this_round": 0,
+                }
+            },
+        }
+    )
+    assert custom_base.best_plays is not None
+    pair = next(
+        play for play in custom_base.best_plays if play.hand == "Pair"
+    )
+    assert pair.est == (100 + 9 + 9) * 5
+
+    eye_view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 3},
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "CURRENT",
+                    "name": "The Eye",
+                    "score": 600,
+                }
+            },
+            "hand": {
+                "count": 1,
+                "limit": 8,
+                "cards": [_raw_play_card("9", "Spades")],
+            },
+            "hands": {
+                "High Card": {
+                    "level": 1,
+                    "chips": 5,
+                    "mult": 1,
+                    "played": 1,
+                    "played_this_round": 1,
+                }
+            },
+        }
+    )
+    assert eye_view.best_plays is not None
+    assert eye_view.best_plays[0].est == 0
+    assert eye_view.best_plays[0].clears is False
+    assert eye_view.best_plays[0].note is not None
+    assert "The Eye" in eye_view.best_plays[0].note
+
+
+@pytest.mark.parametrize(
+    "empty_tags",
+    [None, [], {}],
+    ids=["none", "empty_list", "empty_object"],
+)
+def test_raw_tags_accepts_empty_tables_and_omits_active_tags(
+    empty_tags: Any,
+) -> None:
+    raw = RawGameState.model_validate(
+        {"state": "SHOP", "tags": empty_tags}
+    )
+    assert raw.tags == []
+    view = StateView.from_raw(raw)
+    assert view.active_tags is None
+    assert "active_tags" not in view.to_dict()
+
+
+def test_state_view_exposes_active_tags_and_omits_empty_effect() -> None:
+    raw = RawGameState.model_validate(
+        {
+            "state": "BLIND_SELECT",
+            "tags": [
+                {
+                    "key": "tag_buffoon",
+                    "name": "Buffoon Tag",
+                    "effect": "Shop has a free Mega Buffoon Pack",
+                },
+                {
+                    "key": "tag_orbital",
+                    "name": "Orbital Tag",
+                    "effect": "Upgrade Pair by 3 levels",
+                },
+                {"key": "tag_blank", "name": "", "effect": None},
+            ],
+        }
+    )
+    assert [tag.key for tag in raw.tags] == [
+        "tag_buffoon",
+        "tag_orbital",
+        "tag_blank",
+    ]
+    assert raw.tags[2].effect == ""
+
+    view = StateView.from_raw(raw)
+    assert view.active_tags is not None
+    assert len(view.active_tags) == 3
+    assert view.active_tags[0].name == "Buffoon Tag"
+    assert view.active_tags[0].effect == "Shop has a free Mega Buffoon Pack"
+    assert view.active_tags[1].name == "Orbital Tag"
+    dumped = view.to_dict()
+    assert dumped["active_tags"] == [
+        {
+            "name": "Buffoon Tag",
+            "effect": "Shop has a free Mega Buffoon Pack",
+        },
+        {
+            "name": "Orbital Tag",
+            "effect": "Upgrade Pair by 3 levels",
+        },
+        {"name": "tag_blank"},
+    ]
+
+
+_STANDARD_XMULT_ALERT = (
+    "乘区预警: 已到中后期且缺少 ×Mult 乘区，商店优先补乘倍小丑或玻璃/钢铁牌"
+)
+_PLASMA_XMULT_ALERT = (
+    "等离子乘区预警: 等离子高底注需单侧极致爆发"
+    "（超高筹码或 ×Mult/玻璃红封重触发），勿平均分散三乘区"
+)
+
+
+def _shop_mult_alerts(
+    *,
+    deck: str | None,
+    ante_num: int,
+    joker_cards: list[dict[str, Any]] | None = None,
+    boss_score: int = 600,
+) -> list[str]:
+    jokers = joker_cards or []
+    payload: dict[str, Any] = {
+        "state": "SHOP",
+        "ante_num": ante_num,
+        "money": 30,
+        "jokers": {"count": len(jokers), "limit": 5, "cards": jokers},
+        "blinds": {
+            "boss": {
+                "type": "BOSS",
+                "status": "UPCOMING",
+                "name": "The Wall",
+                "score": boss_score,
+            }
+        },
+    }
+    if deck is not None:
+        payload["deck"] = deck
+    return StateView.from_raw(payload).alerts or []
+
+
+def test_shop_xmult_warning_non_plasma_behavior_is_unchanged() -> None:
+    assert _STANDARD_XMULT_ALERT in _shop_mult_alerts(deck=None, ante_num=4)
+    assert _STANDARD_XMULT_ALERT in _shop_mult_alerts(deck="RED", ante_num=4)
+    # 非 PLASMA 牌组即使持有高筹码核心，仍保留原有三乘区补齐提醒。
+    assert _STANDARD_XMULT_ALERT in _shop_mult_alerts(
+        deck="RED",
+        ante_num=6,
+        joker_cards=[_raw_joker("j_stuntman")],
+    )
+    assert not any(
+        "乘区预警" in alert
+        for alert in _shop_mult_alerts(deck="RED", ante_num=3)
+    )
+    assert not any(
+        "乘区预警" in alert
+        for alert in _shop_mult_alerts(
+            deck="RED",
+            ante_num=6,
+            joker_cards=[_raw_joker("j_cavendish")],
+        )
+    )
+    hidden_alerts = _shop_mult_alerts(
+        deck="RED",
+        ante_num=6,
+        joker_cards=[_raw_joker("j_stuntman", hidden=True)],
+    )
+    assert any("公平模式" in alert for alert in hidden_alerts)
+    assert not any("乘区预警" in alert for alert in hidden_alerts)
+
+
+def test_shop_xmult_warning_adapts_to_plasma_deck() -> None:
+    # 前中期没有 ×Mult 时不再套用普通牌组“必须三乘区均配”的文案。
+    early_alerts = _shop_mult_alerts(deck="PLASMA", ante_num=4)
+    assert not any(_STANDARD_XMULT_ALERT in alert for alert in early_alerts)
+    assert any(
+        "等离子提示" in alert and "不必强凑三乘区" in alert
+        for alert in early_alerts
+    )
+    assert not any("等离子乘区预警" in alert for alert in early_alerts)
+
+    # 前中期已有强筹码引擎时，不再催着补 ×Mult/三乘区。
+    chip_core_early = _shop_mult_alerts(
+        deck="PLASMA",
+        ante_num=5,
+        joker_cards=[_raw_joker("j_blue_joker")],
+    )
+    assert not any(
+        "乘区预警" in alert or "等离子" in alert
+        for alert in chip_core_early
+    )
+
+    # ante >= 6 且缺少高筹码核心时，改为等离子高底注单侧爆发提示。
+    mid_alerts = _shop_mult_alerts(
+        deck="PLASMA",
+        ante_num=6,
+        joker_cards=[_raw_joker("j_abstract")],
+    )
+    assert any(alert == _PLASMA_XMULT_ALERT for alert in mid_alerts)
+    assert not any(_STANDARD_XMULT_ALERT in alert for alert in mid_alerts)
+
+    # 牌组大小写与首尾空白不影响识别。
+    assert _PLASMA_XMULT_ALERT in _shop_mult_alerts(
+        deck=" plasma ", ante_num=6
+    )
+
+    # 已持有 ×Mult 小丑时所有牌组都不提示。
+    assert not any(
+        "乘区预警" in alert
+        for alert in _shop_mult_alerts(
+            deck="PLASMA",
+            ante_num=8,
+            joker_cards=[_raw_joker("j_cavendish")],
+            boss_score=200_000,
+        )
+    )
+
+    # 公平模式存在翻面小丑时，不能臆断缺少 ×Mult。
+    hidden_alerts = _shop_mult_alerts(
+        deck="PLASMA",
+        ante_num=8,
+        joker_cards=[_raw_joker("j_stuntman", hidden=True)],
+        boss_score=200_000,
+    )
+    assert any("公平模式" in alert for alert in hidden_alerts)
+    assert not any("乘区预警" in alert for alert in hidden_alerts)
+
+
+@pytest.mark.parametrize(
+    "chip_core_key",
+    [
+        "j_stuntman",
+        "j_bull",
+        "j_banner",
+        "j_arrowhead",
+        "j_blue_joker",
+        "j_runner",
+        "j_wee",
+    ],
+)
+def test_plasma_chip_core_suppresses_xmult_warning_until_pressure(
+    chip_core_key: str,
+) -> None:
+    core = [_raw_joker(chip_core_key)]
+    # 常规 ante 6/7 目标分下，已有高筹码核心则不提示。
+    for ante_num in (6, 7):
+        alerts = _shop_mult_alerts(
+            deck="PLASMA", ante_num=ante_num, joker_cards=core
+        )
+        assert not any(
+            "乘区预警" in alert or "等离子" in alert for alert in alerts
+        )
+
+    # 高底注目标分压力大（boss >= 100000 或 ante >= 8）时恢复等离子提醒。
+    score_pressure = _shop_mult_alerts(
+        deck="PLASMA",
+        ante_num=7,
+        joker_cards=core,
+        boss_score=100_000,
+    )
+    assert _PLASMA_XMULT_ALERT in score_pressure
+    assert _PLASMA_XMULT_ALERT in _shop_mult_alerts(
+        deck="PLASMA",
+        ante_num=8,
+        joker_cards=core,
+        boss_score=600,
+    )
+    assert not any(
+        "乘区预警" in alert
+        for alert in _shop_mult_alerts(
+            deck="PLASMA",
+            ante_num=7,
+            joker_cards=core,
+            boss_score=99_999,
+        )
     )

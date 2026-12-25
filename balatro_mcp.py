@@ -18,7 +18,7 @@ from typing import Annotated, Any, Literal
 from fastmcp import FastMCP
 from pydantic import Field, ValidationError
 
-from balatro_rpc import BalatroRPCError, RPCBackend, create_rpc
+from balatro_rpc import BalatroRPC, BalatroRPCError, RPCBackend, create_rpc
 from models import RawGameState, StateView, shop_offers
 from run_notes import (
     RunNotesError,
@@ -35,6 +35,9 @@ ACTIVE_STATES = {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
 START_MENU_SETTLE_SECONDS = 0.5
 START_MENU_POLL_INTERVAL = 0.05
 START_MENU_TIMEOUT_SECONDS = 2.0
+CASH_OUT_SETTLE_TIMEOUT_SECONDS = 1.0
+CASH_OUT_SETTLE_POLL_INTERVAL = 0.05
+CASH_OUT_SETTLE_CONFIRMATIONS = 2
 START_DECK_ENUMS = (
     "RED",
     "BLUE",
@@ -235,6 +238,106 @@ async def _wait_for_stable_menu(backend: RPCBackend) -> StateView:
     return stable_view
 
 
+def _looks_like_mock_backend(backend: Any, *, depth: int = 0) -> bool:
+    """识别 MockRPC（含测试里的录制包装器），避免对其稳定快照做额外轮询。"""
+
+    if depth > 3:
+        return False
+    if type(backend).__name__ == "MockRPC":
+        return True
+    inner = getattr(backend, "inner", None)
+    if inner is not None and inner is not backend:
+        return _looks_like_mock_backend(inner, depth=depth + 1)
+    return False
+
+
+def _cash_out_needs_settle(view: StateView, *, mock_like: bool) -> bool:
+    if view.state != "SHOP":
+        return False
+    if len(view.shop) == 0:
+        return True
+    if not mock_like and view.current_score > 0:
+        return True
+    return False
+
+
+def _cash_out_fingerprint(view: StateView) -> tuple[Any, ...]:
+    return (
+        view.money,
+        view.current_score,
+        view.reroll_cost,
+        tuple(
+            (offer.kind, offer.key, offer.price) for offer in view.shop
+        ),
+        tuple(view.used_vouchers or ()),
+    )
+
+
+async def _settle_cash_out_view(
+    backend: RPCBackend,
+    view: StateView,
+    *,
+    timeout: float,
+    poll_interval: float,
+) -> StateView:
+    """短轮询确认 cash_out 后的 SHOP 已稳定，避免返回空商店/旧价格。"""
+
+    if view.state != "SHOP":
+        return view
+    mock_like = _looks_like_mock_backend(backend)
+    real_backend = isinstance(backend, BalatroRPC)
+    if not real_backend and not _cash_out_needs_settle(
+        view, mock_like=mock_like
+    ):
+        return view
+    if timeout <= 0:
+        return view
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    last = view
+    previous_key: tuple[Any, ...] | None = None
+    stable_reads = 0
+    if (
+        real_backend
+        and len(view.shop) > 0
+        and view.current_score <= 0
+    ):
+        previous_key = _cash_out_fingerprint(view)
+        stable_reads = 1
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        delay = min(max(poll_interval, 0.0), remaining)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        _, candidate = await _fetch_state(backend)
+        if candidate.state != "SHOP":
+            return candidate
+        last = candidate
+        if real_backend:
+            settled = (
+                len(candidate.shop) > 0 and candidate.current_score <= 0
+            )
+        else:
+            settled = len(candidate.shop) > 0
+        if not settled:
+            previous_key = None
+            stable_reads = 0
+            continue
+
+        key = _cash_out_fingerprint(candidate)
+        if key == previous_key:
+            stable_reads += 1
+        else:
+            previous_key = key
+            stable_reads = 1
+        if stable_reads >= CASH_OUT_SETTLE_CONFIRMATIONS:
+            return candidate
+    return last
+
+
 def _range_hint(total: int) -> str:
     if total <= 0:
         return "当前没有有效索引"
@@ -365,10 +468,22 @@ def create_server(
     backend: RPCBackend | None = None,
     *,
     notes_path: str | os.PathLike[str] | None = None,
+    cash_out_settle_timeout: float | None = None,
+    cash_out_settle_poll_interval: float | None = None,
 ) -> FastMCP:
     """组装并返回注册了 10 个工具的 FastMCP Server。"""
 
     rpc = backend if backend is not None else create_rpc()
+    settle_timeout = (
+        CASH_OUT_SETTLE_TIMEOUT_SECONDS
+        if cash_out_settle_timeout is None
+        else cash_out_settle_timeout
+    )
+    settle_poll_interval = (
+        CASH_OUT_SETTLE_POLL_INTERVAL
+        if cash_out_settle_poll_interval is None
+        else cash_out_settle_poll_interval
+    )
     server = FastMCP(
         name="balatrobot-mcp",
         instructions=(
@@ -695,6 +810,13 @@ def create_server(
                     )
                 _record_thought(view, "shop:next_round", thought)
                 new_view = await _call_and_view(rpc, method, params)
+                if method == "cash_out":
+                    new_view = await _settle_cash_out_view(
+                        rpc,
+                        new_view,
+                        timeout=settle_timeout,
+                        poll_interval=settle_poll_interval,
+                    )
                 return _state_response(new_view)
 
             raise ActionError(

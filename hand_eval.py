@@ -4,24 +4,28 @@
 
 - 完整枚举 1–5 张手牌组合；Wild 可补任意花色，Stone 不参与点数/花色判定；
 - Debuff 牌仍参与牌型构成，但不提供自身筹码、增强、版本和重触发；
+- 背面朝上的暗牌（state.hidden / face_down）不参与候选组合、留手加成或 Joker
+  效果解析；暗牌的身份与数值一律不读取，避免从估分反推隐藏信息；
 - 只计入无随机性的固定牌面效果、可直接解析且无条件的 Joker 数值效果；
-- 条件型/复制型等无法可靠静态判断的 Joker 不计入，避免虚高分数。
+- 支持常见确定性小丑、版本、重触发、留手效果与 Blueprint/Brainstorm 复制；
+- 支持 Plasma 牌组结算、中文/英文 Joker effect 解析与常见 Boss 约束。
 
 估分从 1 级牌型底分开始（可用 hand_levels 提供已升级牌型的等级），按
-“1 级底分 → 计分牌从左到右（红蜡封重触发）→ 未打出钢铁牌 → Joker（按当前
-顺序）”结算；最后四舍五入为整数。实际游戏还可能受随机效果、Boss 修正、牌组
-与更多未建模 Joker 影响，所以结果字段命名为 est（估算值）。
+“底分 → 计分牌从左到右（含重触发/单牌触发小丑）→ 留手牌与留手小丑 →
+Joker 主结算（按站位顺序）→ Plasma 平衡”结算；最后四舍五入为整数。
+实际游戏还可能受随机效果、更多未建模 Joker 影响，所以结果字段命名为 est。
 """
 
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from itertools import combinations
+import math
 import re
 from typing import Any, Mapping, Sequence
 
-from joker_data import PLUS_MULT_JOKERS, XMULT_JOKERS
+from joker_data import JOKER_RARITIES, PLUS_MULT_JOKERS, XMULT_JOKERS
 
 
 SUIT_CODES: tuple[str, ...] = ("S", "H", "C", "D")
@@ -193,6 +197,18 @@ def _is_raw_card_shape(value: Any) -> bool:
     return hasattr(value, "value") and hasattr(value, "modifier")
 
 
+def _is_face_down(value: Any) -> bool:
+    if isinstance(value, PlayCard):
+        return bool(value.face_down)
+    flag = _get_field(value, "face_down", None)
+    if flag:
+        return True
+    state = _get_field(value, "state", None)
+    if state is not None and bool(_get_field(state, "hidden", False)):
+        return True
+    return bool(flag)
+
+
 @dataclass(frozen=True)
 class PlayCard:
     """估分用的最小卡牌视图。"""
@@ -204,12 +220,22 @@ class PlayCard:
     edition: str = ""
     seal: str = ""
     debuff: bool = False
+    face_down: bool = False
+    highlighted: bool = False
 
 
 def parse_card(value: Any, index: int | None = None) -> PlayCard:
     """把 RawCard / CardView / dict 归一为 PlayCard。"""
 
     if isinstance(value, PlayCard):
+        if value.face_down:
+            return PlayCard(
+                index=value.index if index is None else int(index),
+                rank=None,
+                suit=None,
+                face_down=True,
+                highlighted=value.highlighted,
+            )
         return PlayCard(
             index=value.index if index is None else int(index),
             rank=value.rank,
@@ -218,6 +244,8 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
             edition=value.edition,
             seal=value.seal,
             debuff=value.debuff,
+            face_down=False,
+            highlighted=value.highlighted,
         )
 
     if index is None:
@@ -225,6 +253,20 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
         if own_index is None:
             own_index = _get_field(value, "index", 0)
         index = int(own_index or 0)
+
+    highlighted_value = _get_field(value, "highlighted", False)
+    if _is_face_down(value):
+        # 入口脱敏：暗牌不读取/不保留任何可推断身份的属性。
+        state = _get_field(value, "state", None)
+        if state is not None and not highlighted_value:
+            highlighted_value = _get_field(state, "highlight", False)
+        return PlayCard(
+            index=int(index),
+            rank=None,
+            suit=None,
+            face_down=True,
+            highlighted=bool(highlighted_value),
+        )
 
     if _is_raw_card_shape(value):
         card_value = _get_field(value, "value")
@@ -241,6 +283,11 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
         seal_value = _get_field(modifier, "seal") if modifier is not None else None
         debuff_value = (
             _get_field(card_state, "debuff", False)
+            if card_state is not None
+            else False
+        )
+        highlighted_value = bool(highlighted_value) or bool(
+            _get_field(card_state, "highlight", False)
             if card_state is not None
             else False
         )
@@ -268,14 +315,202 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
         edition=edition,
         seal=seal,
         debuff=bool(debuff_value),
+        highlighted=bool(highlighted_value),
     )
 
 
-def _parse_joker(value: Any) -> tuple[str, str, bool]:
+_CURRENT_PREFIX_RE = re.compile(
+    r"^(?:当前为|当前|现在为|现在|Currently|Current)\s*",
+    flags=re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class _JokerInfo:
+    key: str
+    effect: str = ""
+    debuff: bool = False
+    face_down: bool = False
+    edition: str = ""
+    rarity: str | None = None
+    parsed_chips: float = 0.0
+    parsed_mult: float = 0.0
+    parsed_xmult: float | None = None
+
+
+def _normalize_effect_text(effect: Any) -> str:
+    text = str(effect or "")
+    for old, new in (
+        ("（", "("),
+        ("）", ")"),
+        ("＋", "+"),
+        ("－", "-"),
+        ("Ｘ", "X"),
+        ("ｘ", "x"),
+        ("＊", "*"),
+        ("／", "/"),
+        ("\u3000", " "),
+    ):
+        text = text.replace(old, new)
+    return " ".join(text.split())
+
+
+def _unit_kind(unit: str | None) -> str | None:
+    if not unit:
+        return None
+    value = unit.strip().lower()
+    if value in {"筹码", "chip", "chips"}:
+        return "chips"
+    if value in {"倍率", "mult"}:
+        return "mult"
+    return None
+
+
+def _infer_bonus_unit(context_text: str, key: str | None) -> str | None:
+    lowered = context_text.lower()
+    has_chips = "筹码" in context_text or "chip" in lowered
+    has_mult = "倍率" in context_text or "mult" in lowered
+    if has_chips and not has_mult:
+        return "chips"
+    if has_mult and not has_chips:
+        return "mult"
+    if key and key in PLUS_MULT_JOKERS:
+        return "mult"
+    if has_chips:
+        return "chips"
+    if has_mult:
+        return "mult"
+    return None
+
+
+def _parse_effect_bonus(
+    effect: str, key: str | None = None
+) -> tuple[float, float, float | None]:
+    """从 Joker effect 中解析当前已确认的数值。
+
+    返回 (chips, mult, xmult)；未解析到时为 (0, 0, None)。优先读取括号内
+    游戏给出的当前值（兼容中英文、全角/半角括号），不接受带 "/" 的条件计数
+    （例如 Driver's License 的 ``当前为 5/16``），也不会把条件描述正文里的
+    ``×3`` 误当成已生效数值。
+    """
+
+    text = _normalize_effect_text(effect)
+    if not text:
+        return 0.0, 0.0, None
+
+    if key == "j_drivers_license":
+        # 条件型 ×M 小丑：仅当括号里的 X/Y 计数已满足（X >= Y > 0）时，
+        # 才从描述正文读取倍率；"0" 或 "5/16" 均视为未触发。
+        ratio_active = False
+        for match in re.finditer(r"\(([^()]*)\)", text):
+            inner = _CURRENT_PREFIX_RE.sub("", match.group(1).strip())
+            inner = re.sub(r"\s+", "", inner)
+            ratio = re.fullmatch(r"(\d+)/(\d+)", inner)
+            if ratio is None:
+                continue
+            numerator, denominator = int(ratio.group(1)), int(ratio.group(2))
+            if denominator > 0 and numerator >= denominator:
+                ratio_active = True
+            break
+        if not ratio_active:
+            return 0.0, 0.0, None
+        body = re.sub(r"\([^()]*\)", " ", text)
+        times_in_body = re.search(
+            r"[×xX*]\s*(\d+(?:\.\d+)?)\s*(?:倍率|Mult)?",
+            body,
+            flags=re.IGNORECASE,
+        )
+        if times_in_body is not None:
+            number = float(times_in_body.group(1))
+            if number > 1:
+                return 0.0, 0.0, number
+        return 0.0, 0.0, None
+
+    candidates: list[tuple[bool, float, float, float | None]] = []
+    for match in re.finditer(r"\(([^()]*)\)", text):
+        inner = match.group(1).strip()
+        explicit_current = bool(_CURRENT_PREFIX_RE.match(inner))
+        cleaned = _CURRENT_PREFIX_RE.sub("", inner).strip()
+        cleaned = re.sub(r"\s+", "", cleaned)
+        if not cleaned or "/" in cleaned:
+            continue
+
+        plus_match = re.fullmatch(
+            r"\+(\d+(?:\.\d+)?)(筹码|Chips?|倍率|Mult)?",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if plus_match is not None:
+            number = float(plus_match.group(1))
+            if number <= 0:
+                continue
+            unit = _unit_kind(plus_match.group(2))
+            if unit is None:
+                context_without_parens = re.sub(r"\([^()]*\)", " ", text)
+                unit = _infer_bonus_unit(context_without_parens, key)
+            if unit == "chips":
+                candidates.append((explicit_current, number, 0.0, None))
+            elif unit == "mult":
+                candidates.append((explicit_current, 0.0, number, None))
+            continue
+
+        times_match = re.fullmatch(
+            r"[×xX*](\d+(?:\.\d+)?)(倍率|Mult)?",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+        if times_match is not None:
+            number = float(times_match.group(1))
+            if number > 1:
+                candidates.append((explicit_current, 0.0, 0.0, number))
+
+    if candidates:
+        chosen = next(
+            (item for item in candidates if item[0]), candidates[0]
+        )
+        _, chips, mult, xmult = chosen
+        return chips, mult, xmult
+
+    # 没有括号时只接受整段就是简单数值的写法，避免解析条件型长句中的公式。
+    stripped = text.rstrip(" .。")
+    plus = re.fullmatch(
+        r"\+\s*(\d+(?:\.\d+)?)\s*(筹码|Chips?|倍率|Mult)?",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    if plus is not None:
+        number = float(plus.group(1))
+        if number <= 0:
+            return 0.0, 0.0, None
+        unit = _unit_kind(plus.group(2))
+        if unit is None:
+            unit = _infer_bonus_unit("", key)
+        if unit == "chips":
+            return number, 0.0, None
+        if unit == "mult":
+            return 0.0, number, None
+        return 0.0, 0.0, None
+
+    times = re.fullmatch(
+        r"[×xX*]\s*(\d+(?:\.\d+)?)\s*(倍率|Mult)?",
+        stripped,
+        flags=re.IGNORECASE,
+    )
+    if times is not None:
+        number = float(times.group(1))
+        if number > 1:
+            return 0.0, 0.0, number
+    return 0.0, 0.0, None
+
+
+def _parse_joker_info(value: Any) -> _JokerInfo:
+    if _is_face_down(value):
+        return _JokerInfo(key="", effect="", face_down=True)
     key = str(_get_field(value, "key", "") or "")
     if _is_raw_card_shape(value):
         raw_value = _get_field(value, "value")
         raw_state = _get_field(value, "state")
+        raw_modifier = _get_field(value, "modifier")
         effect = (
             str(_get_field(raw_value, "effect", "") or "")
             if raw_value is not None
@@ -286,87 +521,124 @@ def _parse_joker(value: Any) -> tuple[str, str, bool]:
             if raw_state is not None
             else False
         )
+        edition_raw = (
+            _get_field(raw_modifier, "edition", None)
+            if raw_modifier is not None
+            else None
+        )
+        rarity_raw = _get_field(value, "rarity", None)
     else:
         effect = str(_get_field(value, "effect", "") or "")
         debuff = bool(_get_field(value, "debuff", False))
-    return key, effect, debuff
+        edition_raw = _get_field(value, "edition", None)
+        rarity_raw = _get_field(value, "rarity", None)
 
-
-def _parse_effect_bonus(effect: str) -> tuple[float, float, float | None]:
-    """从 Joker effect 中解析无条件可确认的数值。
-
-    返回 (chips, mult, xmult)；未解析到时为 (0, 0, None)。优先接受游戏已算出
-    当前值的括号形式（例如 "+3 Mult for each Joker card (+9 Mult)"），否则只
-    接受整段 effect 恰为 "+N Chips" / "+N Mult" / "×N Mult" 的无条件写法。
-    """
-
-    text = " ".join(str(effect or "").split())
-    if not text:
-        return 0.0, 0.0, None
-
-    resolved = re.search(
-        r"\(\s*([+×xX*])\s*(\d+(?:\.\d+)?)\s*(Chips|Mult)\s*\)",
-        text,
-        flags=re.IGNORECASE,
+    edition = normalize_edition(edition_raw)
+    rarity = (
+        rarity_raw
+        if isinstance(rarity_raw, str) and rarity_raw.strip()
+        else JOKER_RARITIES.get(key)
     )
-    if resolved is not None:
-        sign, number, unit = resolved.groups()
-        value = float(number)
-        if unit.lower() == "chips":
-            return (value, 0.0, None) if sign == "+" else (0.0, 0.0, None)
-        if sign == "+":
-            return 0.0, value, None
-        return 0.0, 0.0, value
-
-    stripped = text.rstrip(" .")
-    plus = re.fullmatch(
-        r"([+-])\s*(\d+(?:\.\d+)?)\s*(Chips|Mult)", stripped, flags=re.IGNORECASE
+    chips, mult, xmult = _parse_effect_bonus(effect, key=key)
+    return _JokerInfo(
+        key=key,
+        effect=effect,
+        debuff=debuff,
+        face_down=False,
+        edition=edition,
+        rarity=str(rarity).strip() if rarity else None,
+        parsed_chips=chips,
+        parsed_mult=mult,
+        parsed_xmult=xmult,
     )
-    if plus is not None:
-        sign, number, unit = plus.groups()
-        if sign != "+":
-            return 0.0, 0.0, None
-        value = float(number)
-        if unit.lower() == "chips":
-            return value, 0.0, None
-        return 0.0, value, None
 
-    times = re.fullmatch(
-        r"[×xX*]\s*(\d+(?:\.\d+)?)\s*Mult", stripped, flags=re.IGNORECASE
-    )
-    if times is not None:
-        return 0.0, 0.0, float(times.group(1))
-    return 0.0, 0.0, None
+
+def _parse_joker(value: Any) -> tuple[str, str, bool]:
+    info = _parse_joker_info(value)
+    return info.key, info.effect, info.debuff
 
 
 # 静态分类无法说明数值时，唯一有明确通用倍率的一张小丑。
 _KNOWN_STATIC_XMULT = {"j_cavendish": 3.0}
 
+_HAND_CONTAINS: dict[str, frozenset[str]] = {
+    "Pair": frozenset(
+        {
+            "Pair",
+            "Two Pair",
+            "Three of a Kind",
+            "Full House",
+            "Four of a Kind",
+            "Five of a Kind",
+            "Flush House",
+            "Flush Five",
+        }
+    ),
+    "Two Pair": frozenset({"Two Pair", "Full House", "Flush House"}),
+    "Three of a Kind": frozenset(
+        {
+            "Three of a Kind",
+            "Full House",
+            "Four of a Kind",
+            "Five of a Kind",
+            "Flush House",
+            "Flush Five",
+        }
+    ),
+    "Four of a Kind": frozenset(
+        {"Four of a Kind", "Five of a Kind", "Flush Five"}
+    ),
+    "Straight": frozenset({"Straight", "Straight Flush"}),
+    "Flush": frozenset(
+        {"Flush", "Straight Flush", "Flush House", "Flush Five"}
+    ),
+}
 
-def _joker_effects(joker: Any) -> list[tuple[str, float]]:
-    key, effect, debuff = _parse_joker(joker)
-    if debuff:
-        return []
-    chips, mult, xmult = _parse_effect_bonus(effect)
-    if key in XMULT_JOKERS:
-        if xmult is not None and xmult > 1:
-            return [("xmult", xmult)]
-        if key in _KNOWN_STATIC_XMULT:
-            return [("xmult", _KNOWN_STATIC_XMULT[key])]
-        return []
-    if key in PLUS_MULT_JOKERS:
-        if mult > 0:
-            return [("mult", mult)]
-        return []
-    # 其余小丑没有 xmult / +mult 的静态分类，只接受明确的直接数值解析。
-    effects: list[tuple[str, float]] = []
-    if chips > 0:
-        effects.append(("chips", chips))
-    if mult > 0:
-        effects.append(("mult", mult))
-    if xmult is not None and xmult > 1:
-        effects.append(("xmult", xmult))
-    return effects
+_PER_CARD_KEYS = frozenset(
+    {
+        "j_greedy_joker",
+        "j_lusty_joker",
+        "j_wrathful_joker",
+        "j_gluttenous_joker",
+        "j_arrowhead",
+        "j_onyx_agate",
+        "j_scary_face",
+        "j_smiley",
+        "j_photograph",
+        "j_scholar",
+        "j_even_steven",
+        "j_odd_todd",
+        "j_fibonacci",
+        "j_walkie_talkie",
+    }
+)
+_RETRIGGER_KEYS = frozenset(
+    {
+        "j_hanging_chad",
+        "j_hack",
+        "j_sock_and_buskin",
+        "j_dusk",
+        "j_selzer",
+        "j_mime",
+    }
+)
+_HELD_KEYS = frozenset({"j_baron", "j_shoot_the_moon"})
+_COPY_KEYS = frozenset({"j_blueprint", "j_brainstorm"})
+_NON_GENERIC_MAIN_KEYS = (
+    _PER_CARD_KEYS
+    | _RETRIGGER_KEYS
+    | _HELD_KEYS
+    | _COPY_KEYS
+    | frozenset({"j_splash"})
+)
+
+
+def _hand_contains(hand: str, target: str) -> bool:
+    return hand in _HAND_CONTAINS.get(target, frozenset())
+
+
+def _card_matches_suit(card: PlayCard, suit: str) -> bool:
+    return card.enhancement == "WILD" or card.suit == suit
 
 
 def _rank_groups(nonstone: Sequence[tuple[int, PlayCard]]) -> dict[str, list[int]]:
@@ -554,9 +826,48 @@ class BestPlay:
 class _EvalContext:
     cards: tuple[PlayCard, ...]
     hand_levels: Mapping[str, int]
-    joker_effects: tuple[tuple[str, float], ...]
+    jokers: tuple[_JokerInfo, ...]
+    joker_sources: tuple[int | None, ...]
+    key_counts: Mapping[str, int]
     need: int | float | None
     boss_name: str | None
+    deck: str = ""
+    discards_left: int | None = None
+    hands_left: int | None = None
+    deck_size: int | None = None
+    hand_base_scores: Mapping[str, tuple[float, float]] = field(
+        default_factory=dict
+    )
+    played_this_round: Mapping[str, int] = field(default_factory=dict)
+
+
+def _resolve_joker_sources(
+    jokers: tuple[_JokerInfo, ...],
+) -> tuple[int | None, ...]:
+    """把每个小丑解析为实际生效能力的来源小丑索引。
+
+    Blueprint 复制右侧紧邻小丑，Brainstorm 复制最左侧小丑；支持链式复制，
+    暗面、debuff、越界与循环复制返回 None。
+    """
+
+    def resolve(index: int, visiting: frozenset[int]) -> int | None:
+        if index < 0 or index >= len(jokers):
+            return None
+        if index in visiting:
+            return None
+        info = jokers[index]
+        if info.face_down or info.debuff or not info.key:
+            return None
+        if info.key == "j_blueprint":
+            return resolve(index + 1, visiting | {index})
+        if info.key == "j_brainstorm":
+            return resolve(0, visiting | {index})
+        return index
+
+    return tuple(
+        resolve(index, frozenset())
+        for index in range(len(jokers))
+    )
 
 
 def _build_context(
@@ -565,18 +876,292 @@ def _build_context(
     jokers: Sequence[Any],
     need: int | float | None,
     boss_name: str | None,
+    *,
+    deck: str | None = None,
+    discards_left: int | None = None,
+    hands_left: int | None = None,
+    deck_size: int | None = None,
+    hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
+    played_this_round: Mapping[str, int] | None = None,
 ) -> _EvalContext:
     cards = tuple(parse_card(card, index) for index, card in enumerate(hand_cards))
-    effects: list[tuple[str, float]] = []
-    for joker in jokers:
-        effects.extend(_joker_effects(joker))
+    joker_infos = tuple(_parse_joker_info(joker) for joker in jokers)
+    sources = _resolve_joker_sources(joker_infos)
+    counts = Counter(
+        joker_infos[source].key
+        for source in sources
+        if source is not None and joker_infos[source].key
+    )
+    base_scores: dict[str, tuple[float, float]] = {}
+    for name, values in (hand_base_scores or {}).items():
+        try:
+            base_scores[str(name)] = (float(values[0]), float(values[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    played = {
+        str(name): int(value or 0)
+        for name, value in (played_this_round or {}).items()
+    }
+    normalized_deck = str(deck).strip().upper() if deck else ""
     return _EvalContext(
         cards=cards,
         hand_levels=dict(hand_levels or {}),
-        joker_effects=tuple(effects),
+        jokers=joker_infos,
+        joker_sources=sources,
+        key_counts=dict(counts),
         need=need,
         boss_name=boss_name,
+        deck=normalized_deck,
+        discards_left=discards_left,
+        hands_left=hands_left,
+        deck_size=deck_size,
+        hand_base_scores=base_scores,
+        played_this_round=played,
     )
+
+
+def _boss_contains(boss_name: str | None, needle: str) -> bool:
+    if not boss_name:
+        return False
+    return needle in " ".join(str(boss_name).split()).lower()
+
+
+def _base_hand_score(
+    context: _EvalContext, hand: str
+) -> tuple[float, float]:
+    base_chips, base_mult, gain_chips, gain_mult = HAND_LEVEL_TABLE[hand]
+    level = max(1, int(context.hand_levels.get(hand, 1) or 1))
+    table_chips = float(base_chips + gain_chips * (level - 1))
+    table_mult = float(base_mult + gain_mult * (level - 1))
+    chips = table_chips
+    mult = table_mult
+
+    provided = context.hand_base_scores.get(hand)
+    provided_valid = False
+    if provided is not None:
+        p_chips, p_mult = provided
+        if p_chips > 0:
+            chips = p_chips
+        if p_mult > 0:
+            mult = p_mult
+        provided_valid = p_chips > 0 and p_mult > 0
+
+    if _boss_contains(context.boss_name, "flint"):
+        # raw.hands 通常给出未受盲注修正的底分；若上游已提前减半，则按与
+        # 表值的一半一致来识别，避免 The Flint 被二次减半。
+        half_table_chips = float(max(1, math.floor(table_chips / 2)))
+        half_table_mult = float(max(1, math.floor(table_mult / 2)))
+        already_halved = (
+            provided_valid
+            and abs(chips - half_table_chips) < 1e-9
+            and abs(mult - half_table_mult) < 1e-9
+        )
+        if not already_halved:
+            chips = float(max(1, math.floor(chips / 2)))
+            mult = float(max(1, math.floor(mult / 2)))
+    return chips, mult
+
+
+def _apply_joker_edition(
+    edition: str, chips: float, mult: float
+) -> tuple[float, float]:
+    if edition == "FOIL":
+        chips += 50
+    elif edition == "HOLO":
+        mult += 10
+    elif edition == "POLYCHROME":
+        mult *= 1.5
+    return chips, mult
+
+
+def _apply_card_joker_effects(
+    context: _EvalContext,
+    card: PlayCard,
+    *,
+    is_first_face: bool,
+    chips: float,
+    mult: float,
+) -> tuple[float, float]:
+    rank = card.rank
+    is_face = rank in FACE_RANKS
+    jokers = context.jokers
+    for source in context.joker_sources:
+        if source is None:
+            continue
+        key = jokers[source].key
+        if key == "j_greedy_joker" and _card_matches_suit(card, "D"):
+            mult += 3
+        elif key == "j_lusty_joker" and _card_matches_suit(card, "H"):
+            mult += 3
+        elif key == "j_wrathful_joker" and _card_matches_suit(card, "S"):
+            mult += 3
+        elif key == "j_gluttenous_joker" and _card_matches_suit(card, "C"):
+            mult += 3
+        elif key == "j_arrowhead" and _card_matches_suit(card, "S"):
+            chips += 50
+        elif key == "j_onyx_agate" and _card_matches_suit(card, "C"):
+            mult += 7
+        elif key == "j_scary_face" and is_face:
+            chips += 30
+        elif key == "j_smiley" and is_face:
+            mult += 5
+        elif key == "j_photograph" and is_face and is_first_face:
+            mult *= 2
+        elif key == "j_scholar" and rank == "A":
+            chips += 20
+            mult += 4
+        elif key == "j_even_steven" and rank in {"2", "4", "6", "8", "T"}:
+            mult += 4
+        elif key == "j_odd_todd" and rank in {"A", "3", "5", "7", "9"}:
+            chips += 31
+        elif key == "j_fibonacci" and rank in {"A", "2", "3", "5", "8"}:
+            mult += 8
+        elif key == "j_walkie_talkie" and rank in {"T", "4"}:
+            chips += 10
+            mult += 4
+    return chips, mult
+
+
+def _apply_held_cards(
+    context: _EvalContext,
+    selected_set: set[int],
+    chips: float,
+    mult: float,
+) -> tuple[float, float]:
+    mime_count = context.key_counts.get("j_mime", 0)
+    baron_count = context.key_counts.get("j_baron", 0)
+    shoot_count = context.key_counts.get("j_shoot_the_moon", 0)
+    for position, card in enumerate(context.cards):
+        if position in selected_set:
+            continue
+        if card.face_down or card.debuff:
+            continue
+        if card.enhancement == "STEEL":
+            triggers = (
+                1
+                + (1 if card.seal == "RED" and not card.debuff else 0)
+                + mime_count
+            )
+            for _ in range(triggers):
+                mult *= 1.5
+        held_triggers = 1 + mime_count
+        if card.rank == "K" and baron_count:
+            for _ in range(held_triggers):
+                mult *= 1.5 ** baron_count
+        if card.rank == "Q" and shoot_count:
+            mult += 13.0 * shoot_count * held_triggers
+    return chips, mult
+
+
+def _apply_main_joker_ability(
+    context: _EvalContext,
+    key: str,
+    info: _JokerInfo,
+    *,
+    position_index: int,
+    hand: str,
+    selected_count: int,
+    selected_set: set[int],
+    chips: float,
+    mult: float,
+) -> tuple[float, float]:
+    if key == "j_jolly" and _hand_contains(hand, "Pair"):
+        mult += 8
+    elif key == "j_zany" and _hand_contains(hand, "Three of a Kind"):
+        mult += 12
+    elif key == "j_mad" and _hand_contains(hand, "Two Pair"):
+        mult += 10
+    elif key == "j_crazy" and _hand_contains(hand, "Straight"):
+        mult += 12
+    elif key == "j_droll" and _hand_contains(hand, "Flush"):
+        mult += 10
+    elif key == "j_sly" and _hand_contains(hand, "Pair"):
+        chips += 50
+    elif key == "j_wily" and _hand_contains(hand, "Three of a Kind"):
+        chips += 100
+    elif key == "j_clever" and _hand_contains(hand, "Two Pair"):
+        chips += 80
+    elif key == "j_devious" and _hand_contains(hand, "Straight"):
+        chips += 100
+    elif key == "j_crafty" and _hand_contains(hand, "Flush"):
+        chips += 80
+    elif key == "j_duo" and _hand_contains(hand, "Pair"):
+        mult *= 2
+    elif key == "j_trio" and _hand_contains(hand, "Three of a Kind"):
+        mult *= 3
+    elif key == "j_family" and _hand_contains(hand, "Four of a Kind"):
+        mult *= 4
+    elif key == "j_order" and _hand_contains(hand, "Straight"):
+        mult *= 3
+    elif key == "j_tribe" and _hand_contains(hand, "Flush"):
+        mult *= 2
+    elif key == "j_half":
+        if selected_count <= 3:
+            mult += 20
+    elif key == "j_banner":
+        if context.discards_left is not None:
+            chips += float(context.discards_left) * 30
+        elif info.parsed_chips > 0:
+            chips += info.parsed_chips
+    elif key == "j_mystic_summit":
+        if context.discards_left == 0:
+            mult += 15
+    elif key == "j_acrobat":
+        if context.hands_left == 1:
+            mult *= 3
+    elif key == "j_stuntman":
+        chips += 250
+    elif key == "j_joker":
+        mult += 4
+    elif key == "j_gros_michel":
+        mult += 15
+    elif key == "j_cavendish":
+        mult *= 3
+    elif key == "j_baseball":
+        uncommon_count = sum(
+            1
+            for index, other in enumerate(context.jokers)
+            if index != position_index
+            and not other.debuff
+            and not other.face_down
+            and (other.rarity or "").lower() == "uncommon"
+        )
+        if uncommon_count:
+            mult *= 1.5 ** uncommon_count
+    elif key == "j_blackboard":
+        held = [
+            card
+            for index, card in enumerate(context.cards)
+            if index not in selected_set
+        ]
+        if not any(card.face_down for card in held) and all(
+            card.enhancement == "WILD" or card.suit in {"S", "C"}
+            for card in held
+        ):
+            mult *= 3
+    elif key == "j_blue_joker":
+        if info.parsed_chips > 0:
+            chips += info.parsed_chips
+        elif context.deck_size is not None:
+            chips += float(context.deck_size) * 2
+    elif key in _NON_GENERIC_MAIN_KEYS:
+        return chips, mult
+    elif key in XMULT_JOKERS:
+        if info.parsed_xmult is not None and info.parsed_xmult > 1:
+            mult *= info.parsed_xmult
+        elif key in _KNOWN_STATIC_XMULT:
+            mult *= _KNOWN_STATIC_XMULT[key]
+    elif key in PLUS_MULT_JOKERS:
+        if info.parsed_mult > 0:
+            mult += info.parsed_mult
+    else:
+        if info.parsed_chips > 0:
+            chips += info.parsed_chips
+        if info.parsed_mult > 0:
+            mult += info.parsed_mult
+        if info.parsed_xmult is not None and info.parsed_xmult > 1:
+            mult *= info.parsed_xmult
+    return chips, mult
 
 
 def _evaluate_indexed(
@@ -584,6 +1169,8 @@ def _evaluate_indexed(
 ) -> HandEvaluation:
     selected = [context.cards[index] for index in indices]
     hand, scoring = _classify_and_mask(selected)
+    if context.key_counts.get("j_splash", 0) > 0:
+        scoring = set(range(len(selected)))
 
     glass_used = sum(
         1
@@ -602,12 +1189,27 @@ def _evaluate_indexed(
     )
     notes: list[str] = []
     psychic_zero = is_psychic_boss(context.boss_name) and len(indices) < 5
+    eye_zero = (
+        _boss_contains(context.boss_name, "eye")
+        and context.played_this_round.get(hand, 0) > 0
+    )
+    mouth_zero = (
+        _boss_contains(context.boss_name, "mouth")
+        and any(
+            count > 0 for count in context.played_this_round.values()
+        )
+        and context.played_this_round.get(hand, 0) <= 0
+    )
     if psychic_zero:
         notes.append(_PSYCHIC_NOTE)
+    if eye_zero:
+        notes.append("The Eye 禁止重复牌型")
+    if mouth_zero:
+        notes.append("The Mouth 只能打出本回合首个牌型")
     if glass_used:
         notes.append(_GLASS_NOTE)
     note = "；".join(notes) if notes else None
-    if psychic_zero:
+    if psychic_zero or eye_zero or mouth_zero:
         return HandEvaluation(
             hand=hand,
             est=0,
@@ -617,37 +1219,76 @@ def _evaluate_indexed(
             high_value_used=high_value_used,
         )
 
-    base_chips, base_mult, gain_chips, gain_mult = HAND_LEVEL_TABLE[hand]
-    level = max(1, int(context.hand_levels.get(hand, 1) or 1))
-    chips = float(base_chips + gain_chips * (level - 1))
-    mult = float(base_mult + gain_mult * (level - 1))
+    chips, mult = _base_hand_score(context, hand)
 
-    for position, card in enumerate(selected):
-        if position not in scoring:
-            continue
-        triggers = 2 if card.seal == "RED" and not card.debuff else 1
+    first_scoring_position = min(scoring) if scoring else None
+    face_positions = [
+        position
+        for position in sorted(scoring)
+        if selected[position].rank in FACE_RANKS
+    ]
+    first_face_position = face_positions[0] if face_positions else None
+    key_counts = context.key_counts
+    hanging_chad_count = key_counts.get("j_hanging_chad", 0)
+    hack_count = key_counts.get("j_hack", 0)
+    sock_count = key_counts.get("j_sock_and_buskin", 0)
+    dusk_count = (
+        key_counts.get("j_dusk", 0)
+        if context.hands_left == 1
+        else 0
+    )
+    selzer_count = key_counts.get("j_selzer", 0)
+
+    for position in sorted(scoring):
+        card = selected[position]
+        triggers = 1
+        if card.seal == "RED" and not card.debuff:
+            triggers += 1
+        if position == first_scoring_position:
+            triggers += 2 * hanging_chad_count
+        if card.rank in {"2", "3", "4", "5"}:
+            triggers += hack_count
+        if card.rank in FACE_RANKS:
+            triggers += sock_count
+        triggers += dusk_count + selzer_count
         for _ in range(triggers):
             chips, mult = _apply_scoring_trigger(card, chips, mult)
+            chips, mult = _apply_card_joker_effects(
+                context,
+                card,
+                is_first_face=position == first_face_position,
+                chips=chips,
+                mult=mult,
+            )
 
     selected_set = set(indices)
-    for position, card in enumerate(context.cards):
-        if position in selected_set:
-            continue
-        if card.enhancement != "STEEL" or card.debuff:
-            continue
-        mult *= 1.5
-        if card.seal == "RED":
-            mult *= 1.5
+    chips, mult = _apply_held_cards(context, selected_set, chips, mult)
 
-    for kind, value in context.joker_effects:
-        if kind == "chips":
-            chips += value
-        elif kind == "mult":
-            mult += value
-        elif kind == "xmult":
-            mult *= value
+    for position, joker in enumerate(context.jokers):
+        if joker.face_down or joker.debuff:
+            continue
+        source = context.joker_sources[position]
+        if source is not None:
+            source_info = context.jokers[source]
+            if source_info.key:
+                chips, mult = _apply_main_joker_ability(
+                    context,
+                    source_info.key,
+                    source_info,
+                    position_index=position,
+                    hand=hand,
+                    selected_count=len(indices),
+                    selected_set=selected_set,
+                    chips=chips,
+                    mult=mult,
+                )
+        chips, mult = _apply_joker_edition(joker.edition, chips, mult)
 
-    est = int(round(chips * mult))
+    if context.deck == "PLASMA":
+        average = math.floor((chips + mult) / 2)
+        est = int(average * average)
+    else:
+        est = int(round(chips * mult))
     clears = context.need is not None and est >= context.need
     return HandEvaluation(
         hand=hand,
@@ -667,6 +1308,12 @@ def evaluate_hand(
     jokers: Sequence[Any] = (),
     need: int | float | None = None,
     boss_name: str | None = None,
+    deck: str | None = None,
+    discards_left: int | None = None,
+    hands_left: int | None = None,
+    deck_size: int | None = None,
+    hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
+    played_this_round: Mapping[str, int] | None = None,
 ) -> HandEvaluation:
     """估分一个具体出牌组合；indices 是当前手牌中的 0-based 索引。"""
 
@@ -678,9 +1325,66 @@ def evaluate_hand(
     if any(index < 0 or index >= len(hand_cards) for index in indices):
         raise ValueError("selected_indices 越界")
     context = _build_context(
-        hand_cards, hand_levels, jokers, need, boss_name
+        hand_cards,
+        hand_levels,
+        jokers,
+        need,
+        boss_name,
+        deck=deck,
+        discards_left=discards_left,
+        hands_left=hands_left,
+        deck_size=deck_size,
+        hand_base_scores=hand_base_scores,
+        played_this_round=played_this_round,
     )
-    return _evaluate_indexed(context, indices)
+    if any(context.cards[index].face_down for index in indices):
+        raise ValueError("selected_indices 不能包含背面朝上的暗牌")
+    evaluation = _evaluate_indexed(context, indices)
+    return _maybe_reorder_note(context, evaluation, tuple(indices))
+
+
+def _maybe_reorder_note(
+    context: _EvalContext,
+    evaluation: HandEvaluation,
+    indices: tuple[int, ...],
+) -> HandEvaluation:
+    if evaluation.est <= 0:
+        return evaluation
+    if not (
+        context.key_counts.get("j_hanging_chad", 0)
+        or context.key_counts.get("j_photograph", 0)
+    ):
+        return evaluation
+    selected = [context.cards[index] for index in indices]
+    _, scoring = _classify_and_mask(selected)
+    if context.key_counts.get("j_splash", 0) > 0:
+        scoring = set(range(len(selected)))
+
+    best_indices: tuple[int, ...] | None = None
+    best_est = evaluation.est
+    for order_position, card_index in enumerate(indices):
+        if order_position not in scoring:
+            continue
+        alternative = (card_index,) + tuple(
+            index for index in indices if index != card_index
+        )
+        if alternative == indices:
+            continue
+        alt_eval = _evaluate_indexed(context, alternative)
+        if alt_eval.est > best_est:
+            best_est = alt_eval.est
+            best_indices = alternative
+    if best_indices is not None and best_est > evaluation.est * 1.05:
+        hint = (
+            f"把 [{best_indices[0]}] 放最左估分可达 ~{best_est}"
+        )
+        note = (
+            f"{evaluation.note}；{hint}"
+            if evaluation.note
+            else hint
+        )
+        return replace(evaluation, note=note)
+    return evaluation
 
 
 def best_plays(
@@ -690,18 +1394,55 @@ def best_plays(
     jokers: Sequence[Any] = (),
     need: int | float | None = None,
     boss_name: str | None = None,
+    deck: str | None = None,
+    discards_left: int | None = None,
+    hands_left: int | None = None,
+    deck_size: int | None = None,
+    hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
+    played_this_round: Mapping[str, int] | None = None,
     limit: int = 4,
 ) -> list[BestPlay]:
     """枚举 1–5 张组合，去重并返回最有价值的前 limit 个候选。"""
 
-    context = _build_context(hand_cards, hand_levels, jokers, need, boss_name)
-    count = len(context.cards)
-    if count == 0 or limit <= 0:
+    context = _build_context(
+        hand_cards,
+        hand_levels,
+        jokers,
+        need,
+        boss_name,
+        deck=deck,
+        discards_left=discards_left,
+        hands_left=hands_left,
+        deck_size=deck_size,
+        hand_base_scores=hand_base_scores,
+        played_this_round=played_this_round,
+    )
+    highlighted = {
+        index
+        for index, card in enumerate(context.cards)
+        if card.highlighted
+    }
+    if any(context.cards[index].face_down for index in highlighted):
         return []
+    eligible = [
+        index
+        for index, card in enumerate(context.cards)
+        if not card.face_down
+    ]
+    if (
+        not eligible
+        or limit <= 0
+        or len(highlighted) > 5
+        or not highlighted.issubset(eligible)
+    ):
+        return []
+    minimum_size = max(1, len(highlighted))
 
     best_by_hand: dict[str, tuple[HandEvaluation, tuple[int, ...]]] = {}
-    for size in range(1, min(5, count) + 1):
-        for indices in combinations(range(count), size):
+    for size in range(minimum_size, min(5, len(eligible)) + 1):
+        for indices in combinations(eligible, size):
+            if highlighted and not highlighted.issubset(indices):
+                continue
             evaluation = _evaluate_indexed(context, indices)
             previous = best_by_hand.get(evaluation.hand)
             candidate_key = (
@@ -727,6 +1468,7 @@ def best_plays(
 
     ranked: list[tuple[tuple[Any, ...], HandEvaluation, tuple[int, ...]]] = []
     for evaluation, indices in best_by_hand.values():
+        evaluation = _maybe_reorder_note(context, evaluation, indices)
         if evaluation.clears:
             key: tuple[Any, ...] = (
                 0,
@@ -801,12 +1543,20 @@ def build_deck_summary(cards: Sequence[Any]) -> dict[str, Any] | None:
         ranks.items(),
         key=lambda item: (-item[1], -RANK_STRENGTH[item[0]], item[0]),
     )[:3]
+    ordered_all_ranks = {
+        rank: ranks[rank]
+        for rank in sorted(
+            RANK_STRENGTH, key=lambda rank: -RANK_STRENGTH[rank]
+        )
+        if ranks.get(rank, 0) > 0
+    }
     summary: dict[str, Any] = {
         "suits": suits,
         "wild": wild,
         "faces": sum(ranks[rank] for rank in FACE_RANKS),
         "aces": ranks.get("A", 0),
         "top_ranks": {rank: count for rank, count in ordered_ranks},
+        "ranks": ordered_all_ranks,
     }
     if special:
         summary["special"] = dict(sorted(special.items()))

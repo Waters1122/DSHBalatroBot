@@ -162,6 +162,21 @@ class RawHandInfo(BaseModel):
     example: Any = None
 
 
+class RawTag(BaseModel):
+    """BalatroBot 导出的当前待触发 Skip Tag。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    key: str = ""
+    name: str = ""
+    effect: str = ""
+
+    @field_validator("key", "name", "effect", mode="before")
+    @classmethod
+    def _none_text_to_empty(cls, value: Any) -> Any:
+        return "" if value is None else str(value)
+
+
 class RawGameState(BaseModel):
     """BalatroBot ``gamestate`` 返回值的宽容解析模型。"""
 
@@ -177,6 +192,7 @@ class RawGameState(BaseModel):
     won: bool | None = False
     used_vouchers: dict[str, Any] = Field(default_factory=dict)
     hands: dict[str, RawHandInfo] = Field(default_factory=dict)
+    tags: list[RawTag] = Field(default_factory=list)
     round: RawRound = Field(default_factory=RawRound)
     blinds: dict[str, RawBlind] = Field(default_factory=dict)
     jokers: RawArea | None = None
@@ -213,6 +229,16 @@ class RawGameState(BaseModel):
         # Lua 空表既可能序列化成 {}，也可能被编码成 []。
         if value is None or (isinstance(value, list) and not value):
             return {}
+        return value
+
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _tags_empty_table_to_list(cls, value: Any) -> Any:
+        # Lua 空表既可能是 []，也可能是 {}；非空也尽量宽松兼容。
+        if value is None:
+            return []
+        if isinstance(value, dict):
+            return list(value.values()) if value else []
         return value
 
 
@@ -279,6 +305,16 @@ class CardView(BaseModel):
         default=None, description="游戏给出的效果说明；小丑会带当前数值状态。"
     )
     sell: int | None = None
+    highlighted: bool | None = Field(
+        default=None,
+        description="仅当前被高亮/强制选中的手牌输出 true；桌面公开状态，不泄露牌面。",
+    )
+    face_down: bool | None = Field(
+        default=None,
+        description=(
+            "仅背面朝上的暗牌输出 true；此时除 i、name 外，其它可见属性已脱敏。"
+        ),
+    )
 
 
 class ShopOfferView(CardView):
@@ -295,6 +331,15 @@ class BlindView(BaseModel):
     effect: str | None = None
     tag_name: str | None = None
     tag_effect: str | None = None
+
+
+class TagView(BaseModel):
+    """当前待触发的 Skip Tag 精简视图。"""
+
+    name: str
+    effect: str | None = Field(
+        default=None, description="标签效果说明；为空时省略。"
+    )
 
 
 class BestPlayView(BaseModel):
@@ -315,14 +360,51 @@ class DeckSummaryView(BaseModel):
     faces: int = 0
     aces: int = 0
     top_ranks: dict[str, int] = Field(default_factory=dict)
+    ranks: dict[str, int] = Field(default_factory=dict)
     special: dict[str, int] | None = None
+
+
+class HandStatView(BaseModel):
+    """牌型当前等级与历史/本回合使用次数。"""
+
+    level: int = 1
+    chips: int | float = 0
+    mult: int | float = 0
+    played: int = 0
+    played_this_round: int = 0
 
 
 _POSITION_ALERT_STATES = frozenset(
     {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
 )
 _FIRST_TRIGGER_JOKERS = frozenset({"j_hanging_chad", "j_photograph"})
+_PLASMA_CHIP_CORE_JOKERS = frozenset(
+    {
+        "j_stuntman",
+        "j_bull",
+        "j_banner",
+        "j_arrowhead",
+        "j_blue_joker",
+        "j_runner",
+        "j_wee",
+    }
+)
+_PLASMA_HIGH_PRESSURE_ANTE = 8
+_PLASMA_HIGH_PRESSURE_SCORE = 100_000
+_JOKER_TAG_NAMES = frozenset(
+    {
+        "buffoon tag",
+        "top-up tag",
+        "uncommon tag",
+        "rare tag",
+        "foil tag",
+        "holographic tag",
+        "polychrome tag",
+        "negative tag",
+    }
+)
 _BOSS_LIMIT_HINTS: dict[str, str] = {
+    "cerulean bell": "每手牌强制选中 1 张手牌（出牌或弃牌都会强制带入该牌）",
     "the psychic": "必须出满 5 张牌（少于 5 张得 0 分）",
     "the eye": "本回合不能重复使用同一种牌型",
     "the mouth": "本回合只能使用同一种牌型",
@@ -377,6 +459,8 @@ def _build_alerts(
     jokers: list[CardView],
     shop: list[ShopOfferView],
     blinds: dict[str, BlindView],
+    joker_limit: int | None = None,
+    deck: str | None = None,
 ) -> list[str]:
     """生成一行动作提醒；没有命中项时调用方会把空列表转为 None。"""
     alerts: list[str] = []
@@ -387,8 +471,34 @@ def _build_alerts(
         if boss is not None:
             alerts.append(_boss_limit_alert(boss))
 
+    # 手牌被强制选中/高亮时紧跟 Boss 限制提醒，避免误弃核心牌。
+    if state_name == "SELECTING_HAND":
+        forced_indices = [
+            card.i for card in hand if card.highlighted is True
+        ]
+        if forced_indices:
+            joined = ", ".join(str(index) for index in forced_indices)
+            alerts.append(
+                f"强制选中: 手牌 [{joined}] 当前处于高亮/强制选中状态，"
+                "出牌或弃牌都会强制带入，注意避免误弃核心牌"
+            )
+
+    # 暗牌合法性提示：只暴露“有几张暗牌”这一公开事实。
+    hidden_count = sum(1 for card in hand if card.face_down) + sum(
+        1 for card in jokers if card.face_down
+    )
+    if hidden_count:
+        alerts.append(
+            f"公平模式: 当前含 {hidden_count} 张背面朝上暗牌，已按公平规则隐藏属性，估分仅基于明牌"
+        )
+    has_hidden_joker = any(bool(joker.face_down) for joker in jokers)
+
     # 1) 小丑站位（与 +Mult / xMult 计分顺序相关，仅提示、不阻止动作）。
-    if state_name in _POSITION_ALERT_STATES and len(jokers) >= 2:
+    if (
+        state_name in _POSITION_ALERT_STATES
+        and len(jokers) >= 2
+        and not has_hidden_joker
+    ):
         xmult_seen = False
         order_inverted = False
         for joker in jokers:
@@ -418,7 +528,7 @@ def _build_alerts(
     has_baseball = any(joker.key == "j_baseball" for joker in jokers) or any(
         offer.key == "j_baseball" for offer in shop
     )
-    if has_baseball:
+    if has_baseball and not has_hidden_joker:
         uncommon_count = sum(
             1 for joker in jokers if joker.rarity == "Uncommon"
         )
@@ -434,6 +544,23 @@ def _build_alerts(
             if detail:
                 alerts.append(f"Boss 提醒: {detail}")
 
+    # 3b) 满槽跳过带小丑奖励标签的盲注时，后续开包无法靠卖小丑腾位。
+    if (
+        state_name == "BLIND_SELECT"
+        and current_blind in {"small", "big"}
+        and joker_limit is not None
+        and joker_limit > 0
+        and len(jokers) >= joker_limit
+    ):
+        blind = blinds.get(current_blind)
+        tag_name = _text(blind.tag_name) if blind is not None else None
+        if tag_name is not None and tag_name.lower() in _JOKER_TAG_NAMES:
+            alerts.append(
+                f"满槽预警: 小丑槽已满（{len(jokers)}/{joker_limit}），"
+                f"当前盲注的 {tag_name} 会直接给予小丑或开启小丑包；"
+                "开包阶段无法卖小丑，满槽跳过会受限"
+            )
+
     # 4) 防憋钱：只在 SHOP 且严格大于 $45 时提示。
     if state_name == "SHOP" and money > 45:
         alerts.append(f"资金充裕（${money}）: 优先补齐战力或升级牌型，避免憋钱")
@@ -444,15 +571,40 @@ def _build_alerts(
             f"经济纪律: 未达 $25 满额利息线，非刚需过渡牌勿轻易重掷（当前 ${money}）"
         )
 
-    # 6) 中后期缺少 xMult 乘区。
+    # 6) 中后期缺少 xMult 乘区；等离子牌组按单侧极致爆发逻辑适配。
     if (
         state_name == "SHOP"
         and ante_num >= 4
+        and not has_hidden_joker
         and not any((joker.key or "") in XMULT_JOKERS for joker in jokers)
     ):
-        alerts.append(
-            "乘区预警: 已到中后期且缺少 ×Mult 乘区，商店优先补乘倍小丑或玻璃/钢铁牌"
-        )
+        if (deck or "").strip().upper() != "PLASMA":
+            alerts.append(
+                "乘区预警: 已到中后期且缺少 ×Mult 乘区，商店优先补乘倍小丑或玻璃/钢铁牌"
+            )
+        else:
+            holds_chip_core = any(
+                (joker.key or "") in _PLASMA_CHIP_CORE_JOKERS
+                for joker in jokers
+            )
+            highest_target = max(
+                (blind.score for blind in blinds.values()), default=0
+            )
+            high_pressure = (
+                ante_num >= _PLASMA_HIGH_PRESSURE_ANTE
+                or highest_target >= _PLASMA_HIGH_PRESSURE_SCORE
+            )
+            if ante_num <= 5:
+                if not holds_chip_core:
+                    alerts.append(
+                        "等离子提示: 等离子牌组前中期可先围绕筹码侧单侧成长，"
+                        "不必强凑三乘区，勿卖强筹码/功能牌换平庸 +Mult 牌"
+                    )
+            elif not holds_chip_core or high_pressure:
+                alerts.append(
+                    "等离子乘区预警: 等离子高底注需单侧极致爆发"
+                    "（超高筹码或 ×Mult/玻璃红封重触发），勿平均分散三乘区"
+                )
 
     # 7) 依赖首张计分牌收益的小丑 + 高收益牌在手里时，提醒先调整手牌顺序。
     if state_name == "SELECTING_HAND" and any(
@@ -460,6 +612,8 @@ def _build_alerts(
     ):
         has_priority_card = False
         for card in hand:
+            if card.face_down:
+                continue
             enhancement = normalize_enhancement(card.enhancement)
             edition = normalize_edition(card.edition)
             seal = normalize_seal(card.seal)
@@ -501,6 +655,14 @@ def _debuff_field(card: RawCard) -> dict[str, Any]:
 
 
 def _hand_card_view(index: int, card: RawCard) -> CardView:
+    if card.state.hidden:
+        return CardView(
+            i=index,
+            rank="?",
+            suit="?",
+            face_down=True,
+            highlighted=True if card.state.highlight else None,
+        )
     rank = _text(card.value.rank)
     suit = _text(card.value.suit)
     data: dict[str, Any] = {
@@ -508,6 +670,7 @@ def _hand_card_view(index: int, card: RawCard) -> CardView:
         "key": _text(card.key),
         "rank": rank,
         "suit": suit,
+        "highlighted": True if card.state.highlight else None,
         **_modifier_fields(card),
         **_debuff_field(card),
     }
@@ -517,7 +680,11 @@ def _hand_card_view(index: int, card: RawCard) -> CardView:
     return CardView(**data)
 
 
-def _owned_card_view(index: int, card: RawCard) -> CardView:
+def _owned_card_view(
+    index: int, card: RawCard, *, hidden_name: str = "Face-down Card"
+) -> CardView:
+    if card.state.hidden:
+        return CardView(i=index, name=hidden_name, face_down=True)
     key = _text(card.key)
     data: dict[str, Any] = {
         "i": index,
@@ -606,7 +773,22 @@ class StateView(BaseModel):
     pack: list[CardView] = Field(default_factory=list)
     shop: list[ShopOfferView] = Field(default_factory=list)
     blinds: dict[str, BlindView] = Field(default_factory=dict)
+    active_tags: list[TagView] | None = Field(
+        default=None,
+        description="当前待触发的 Skip Tags；没有时省略。",
+    )
     hand_levels: dict[str, int] = Field(default_factory=dict)
+    hand_stats: dict[str, HandStatView] | None = Field(
+        default=None,
+        description=(
+            "牌型等级与使用次数；只收录已升级、本回合用过，或 Boss 为 "
+            "The Ox/The Eye/The Mouth 时的相关牌型。"
+        ),
+    )
+    used_vouchers: list[str] | None = Field(
+        default=None,
+        description="已使用的优惠券 key 列表（按字母排序）；没有时省略。",
+    )
     best_plays: list[BestPlayView] | None = Field(
         default=None,
         description="仅 SELECTING_HAND：前 4 个最有价值的合法候选出牌组合；est 为保守估算分数，不是实际结算保证。",
@@ -644,6 +826,14 @@ class StateView(BaseModel):
                 tag_name=_text(blind.tag_name),
                 tag_effect=_text(blind.tag_effect),
             )
+
+        active_tags = [
+            TagView(
+                name=_text(tag.name) or _text(tag.key) or "",
+                effect=_text(tag.effect),
+            )
+            for tag in raw.tags
+        ]
 
         state_name = raw.state
         current_blind: str | None = None
@@ -702,13 +892,37 @@ class StateView(BaseModel):
             for name, info in raw.hands.items()
             if info.level > 1
         }
+        upcoming_boss = blind_views.get("boss")
+        upcoming_boss_name = (
+            " ".join(upcoming_boss.name.split()).lower()
+            if upcoming_boss is not None and upcoming_boss.name
+            else ""
+        )
+        ox_boss = upcoming_boss_name == "the ox"
+        rule_boss = upcoming_boss_name in {"the eye", "the mouth"}
+        hand_stats: dict[str, HandStatView] = {}
+        for name, info in raw.hands.items():
+            if not (
+                info.level > 1
+                or info.played_this_round > 0
+                or rule_boss
+                or (ox_boss and info.played > 0)
+            ):
+                continue
+            hand_stats[name] = HandStatView(
+                level=info.level,
+                chips=info.chips,
+                mult=info.mult,
+                played=info.played,
+                played_this_round=info.played_this_round,
+            )
 
         hand_views = [
             _hand_card_view(index, card)
             for index, card in enumerate(hand_cards)
         ]
         joker_views = [
-            _owned_card_view(index, card)
+            _owned_card_view(index, card, hidden_name="Face-down Joker")
             for index, card in enumerate(joker_cards)
         ]
         consumable_views = [
@@ -736,6 +950,20 @@ class StateView(BaseModel):
                 jokers=joker_views,
                 need=need,
                 boss_name=boss_name,
+                deck=raw.deck,
+                discards_left=raw.round.discards_left,
+                hands_left=raw.round.hands_left,
+                deck_size=(
+                    raw.cards.count if raw.cards is not None else None
+                ),
+                hand_base_scores={
+                    name: (info.chips, info.mult)
+                    for name, info in raw.hands.items()
+                },
+                played_this_round={
+                    name: info.played_this_round
+                    for name, info in raw.hands.items()
+                },
                 limit=4,
             )
             best_play_views = [
@@ -758,15 +986,32 @@ class StateView(BaseModel):
             if summary is not None:
                 deck_summary_view = DeckSummaryView(**summary)
 
+        joker_limit = (
+            raw.jokers.limit if raw.jokers is not None else None
+        )
         alerts = _build_alerts(
             state_name=state_name,
             ante_num=raw.ante_num,
             money=raw.money,
+            deck=_text(raw.deck),
             current_blind=current_blind,
             hand=hand_views,
             jokers=joker_views,
             shop=shop,
             blinds=blind_views,
+            joker_limit=joker_limit,
+        )
+
+        won_value: bool | None = True if raw.won else None
+        if (
+            state_name == "GAME_OVER"
+            and blind_target is not None
+            and raw.round.chips < blind_target
+            and raw.ante_num <= 8
+        ):
+            won_value = False
+        used_vouchers = (
+            sorted(raw.used_vouchers) if raw.used_vouchers else None
         )
 
         return cls(
@@ -778,7 +1023,7 @@ class StateView(BaseModel):
             stake=_text(raw.stake),
             deck_size=raw.cards.count if raw.cards is not None else None,
             deck_summary=deck_summary_view,
-            won=True if raw.won else None,
+            won=won_value,
             current_blind=current_blind,  # type: ignore[arg-type]
             blind_target=blind_target,
             current_score=raw.round.chips,
@@ -787,9 +1032,7 @@ class StateView(BaseModel):
             reroll_cost=(
                 raw.round.reroll_cost if raw.round.reroll_cost > 0 else None
             ),
-            joker_limit=(
-                raw.jokers.limit if raw.jokers is not None else None
-            ),
+            joker_limit=joker_limit,
             consumable_limit=(
                 raw.consumables.limit
                 if raw.consumables is not None
@@ -801,7 +1044,10 @@ class StateView(BaseModel):
             pack=pack_views,
             shop=shop,
             blinds=blind_views,
+            active_tags=active_tags or None,
             hand_levels=hand_levels,
+            hand_stats=hand_stats or None,
+            used_vouchers=used_vouchers,
             best_plays=best_play_views,
             alerts=alerts or None,
         )
