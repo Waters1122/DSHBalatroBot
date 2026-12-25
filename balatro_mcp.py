@@ -175,11 +175,69 @@ def _handle_exception(exc: BaseException, *, operation: str) -> dict[str, Any]:
     )
 
 
-async def _fetch_state(backend: RPCBackend) -> tuple[RawGameState, StateView]:
+class _OverlayLaunchTracker:
+    """跟踪对局进度，在新局/主菜单/会话切换时允许重新探测悬浮窗。
+
+    同一局进行中保持“最多自动拉起一次”，避免用户手动关窗后每步弹窗；
+    当首次看到 ``MENU`` / ``GAME_OVER`` / ``round_num == 0`` 或探测到
+    对局进度回退（换新局）时，允许带 ``force_retry=True`` 重新探测互斥量。
+    """
+
+    def __init__(self) -> None:
+        self._fresh_token: tuple[Any, ...] | None = None
+        self._last_progress: tuple[int, int] | None = None
+
+    @staticmethod
+    def _fresh_token_for(view: StateView) -> tuple[Any, ...] | None:
+        if view.state == "MENU":
+            return ("menu",)
+        if view.state == "GAME_OVER":
+            return ("game_over",)
+        if view.round_num == 0:
+            return ("fresh_run", view.ante_num, view.deck, view.stake)
+        return None
+
+    def should_force_retry(self, view: StateView) -> bool:
+        fresh_token = self._fresh_token_for(view)
+        progress = (view.ante_num, view.round_num)
+        new_run_progress = (
+            self._last_progress is not None
+            and progress < self._last_progress
+        )
+        force_retry = False
+        if fresh_token is not None:
+            if fresh_token != self._fresh_token:
+                force_retry = True
+            self._fresh_token = fresh_token
+        else:
+            # 进入对局中段后清空新局标记，下一次新局/回合归零可再次触发。
+            self._fresh_token = None
+            if new_run_progress:
+                force_retry = True
+        self._last_progress = progress
+        return force_retry
+
+    def mark_context(self, view: StateView) -> None:
+        """记录已显式强制探测过的新局上下文，避免下一步立即重复探测。"""
+
+        self._fresh_token = self._fresh_token_for(view)
+        self._last_progress = (view.ante_num, view.round_num)
+
+
+async def _fetch_state(
+    backend: RPCBackend,
+    *,
+    overlay_tracker: _OverlayLaunchTracker | None = None,
+    trigger_overlay: bool = True,
+) -> tuple[RawGameState, StateView]:
     payload = await backend.call("gamestate")
     raw, view = _raw_and_view(payload)
     # 只有真实拿到并解析出游戏状态后才尝试拉起悬浮窗；仅启动 MCP/DSH 不弹窗。
-    ensure_overlay_running()
+    if trigger_overlay:
+        if overlay_tracker is not None and overlay_tracker.should_force_retry(view):
+            ensure_overlay_running(force_retry=True)
+        else:
+            ensure_overlay_running()
     return raw, view
 
 
@@ -214,7 +272,7 @@ async def _wait_for_stable_menu(backend: RPCBackend) -> StateView:
     deadline = loop.time() + START_MENU_TIMEOUT_SECONDS
     last_state = "UNKNOWN"
     while True:
-        _, view = await _fetch_state(backend)
+        _, view = await _fetch_state(backend, trigger_overlay=False)
         last_state = view.state
         if last_state == "MENU":
             break
@@ -228,7 +286,7 @@ async def _wait_for_stable_menu(backend: RPCBackend) -> StateView:
         await asyncio.sleep(START_MENU_POLL_INTERVAL)
 
     await asyncio.sleep(START_MENU_SETTLE_SECONDS)
-    _, stable_view = await _fetch_state(backend)
+    _, stable_view = await _fetch_state(backend, trigger_overlay=False)
     if stable_view.state != "MENU":
         raise ActionError(
             "INVALID_STATE",
@@ -484,6 +542,7 @@ def create_server(
         if cash_out_settle_poll_interval is None
         else cash_out_settle_poll_interval
     )
+    overlay_tracker = _OverlayLaunchTracker()
     server = FastMCP(
         name="balatrobot-mcp",
         instructions=(
@@ -512,7 +571,7 @@ def create_server(
     )
     async def get_state() -> dict[str, Any]:
         try:
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             return _state_response(view)
         except Exception as exc:  # noqa: BLE001 - 工具边界统一转成错误信封
             return _handle_exception(exc, operation="get_state")
@@ -533,7 +592,7 @@ def create_server(
                 raise ActionError(
                     "BAD_REQUEST", "action 必须是 'play' 或 'skip'"
                 )
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             if view.state != "BLIND_SELECT":
                 raise ActionError(
                     "INVALID_STATE",
@@ -568,7 +627,7 @@ def create_server(
         thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             if view.state != "SELECTING_HAND":
                 raise ActionError(
                     "INVALID_STATE",
@@ -593,7 +652,7 @@ def create_server(
         thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             if view.state != "SELECTING_HAND":
                 raise ActionError(
                     "INVALID_STATE",
@@ -623,7 +682,7 @@ def create_server(
         thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             if view.state not in ACTIVE_STATES:
                 raise ActionError(
                     "INVALID_STATE",
@@ -654,7 +713,7 @@ def create_server(
         thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
             if view.state not in {"SELECTING_HAND", "SMODS_BOOSTER_OPENED"}:
                 raise ActionError(
                     "INVALID_STATE",
@@ -694,7 +753,7 @@ def create_server(
         thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
-            raw, view = await _fetch_state(rpc)
+            raw, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
 
             if action == "buy":
                 _reject_card_indices(card_indices, action="buy")
@@ -905,7 +964,7 @@ def create_server(
             if seed is not None:
                 params["seed"] = seed
 
-            _, view = await _fetch_state(rpc)
+            _, view = await _fetch_state(rpc, trigger_overlay=False)
             if view.state not in {"MENU", "GAME_OVER"} and not force:
                 raise ActionError(
                     "INVALID_STATE",
@@ -938,6 +997,9 @@ def create_server(
                         ),
                     ) from exc
                 raise
+            # 开新局后强制重新探测互斥量：旧会话曾拉起/关窗也能立刻恢复。
+            ensure_overlay_running(force_retry=True)
+            overlay_tracker.mark_context(new_view)
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
             return _handle_exception(exc, operation="start_run")

@@ -178,8 +178,16 @@ def release_overlay_mutex(handle: object | None) -> None:
         pass
 
 
-def ensure_overlay_running(log_path: str | os.PathLike[str] | None = None) -> bool:
-    """自动拉起悬浮窗；每个 MCP 进程最多尝试一次，失败不影响服务。"""
+def ensure_overlay_running(
+    log_path: str | os.PathLike[str] | None = None,
+    *,
+    force_retry: bool = False,
+) -> bool:
+    """自动拉起悬浮窗；同一局最多自动尝试一次，失败不影响服务。
+
+    ``force_retry=True`` 供新局/新会话重新探测互斥量并尝试拉起；若已有
+    运行中的悬浮窗实例仍不会重复启动。
+    """
 
     global _auto_overlay_attempted
     env = os.environ
@@ -187,11 +195,11 @@ def ensure_overlay_running(log_path: str | os.PathLike[str] | None = None) -> bo
         return False
 
     with _AUTO_OVERLAY_LOCK:
-        if _auto_overlay_attempted:
+        if _auto_overlay_attempted and not force_retry:
             return False
         _auto_overlay_attempted = True
         try:
-            if os.name == "nt" and overlay_instance_exists():
+            if overlay_instance_exists():
                 return False
             executable = overlay_python_executable()
             args = [executable, str(OVERLAY_SCRIPT)]

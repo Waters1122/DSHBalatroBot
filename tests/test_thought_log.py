@@ -304,6 +304,44 @@ def test_ensure_overlay_running_skips_existing_instance_and_does_not_retry(
     assert popen_called is False
 
 
+def test_ensure_overlay_running_force_retry_relaunches_when_instance_closed(
+    monkeypatch: pytest.MonkeyPatch, overlay_env: None
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    calls: list[list[str]] = []
+    instance_running = False
+    monkeypatch.setattr(
+        thought_log, "overlay_instance_exists", lambda: instance_running
+    )
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: calls.append(list(args)) or object(),
+    )
+
+    # 同一局内常规调用仍只拉起一次。
+    assert thought_log.ensure_overlay_running() is True
+    assert thought_log.ensure_overlay_running() is False
+    assert len(calls) == 1
+
+    # 用户关掉悬浮窗后，新局/跨会话带 force_retry 重新拉起。
+    assert thought_log.ensure_overlay_running(force_retry=True) is True
+    assert len(calls) == 2
+    assert thought_log.ensure_overlay_running() is False
+    assert len(calls) == 2
+
+    # 已有运行中的实例时 force_retry 也不会重复启动。
+    instance_running = True
+    assert thought_log.ensure_overlay_running(force_retry=True) is False
+    assert len(calls) == 2
+    instance_running = False
+    assert thought_log.ensure_overlay_running(force_retry=True) is True
+    assert len(calls) == 3
+
+
 def test_ensure_overlay_running_pytest_and_mock_branches(
     monkeypatch: pytest.MonkeyPatch, overlay_env: None
 ) -> None:
@@ -329,6 +367,7 @@ def test_ensure_overlay_running_pytest_and_mock_branches(
     # 非 Mock 模式下，显式关闭。
     monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "off")
     assert thought_log.ensure_overlay_running() is False
+    assert thought_log.ensure_overlay_running(force_retry=True) is False
     assert calls == []
     assert thought_log._auto_overlay_attempted is False
     monkeypatch.delenv("BALATRO_AUTO_OVERLAY")
@@ -336,6 +375,7 @@ def test_ensure_overlay_running_pytest_and_mock_branches(
     # Mock 模式默认不弹窗；只有显式 =1 才覆盖。
     monkeypatch.setenv("MOCK_MODE", "1")
     assert thought_log.ensure_overlay_running() is False
+    assert thought_log.ensure_overlay_running(force_retry=True) is False
     assert calls == []
     assert thought_log._auto_overlay_attempted is False
     monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")

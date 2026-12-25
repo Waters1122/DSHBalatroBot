@@ -224,11 +224,21 @@ class PlayCard:
     highlighted: bool = False
 
 
-def parse_card(value: Any, index: int | None = None) -> PlayCard:
-    """把 RawCard / CardView / dict 归一为 PlayCard。"""
+def parse_card(
+    value: Any,
+    index: int | None = None,
+    *,
+    mask_face_down: bool = True,
+) -> PlayCard:
+    """把 RawCard / CardView / dict 归一为 PlayCard。
+
+    默认 ``mask_face_down=True``，入口即对暗牌脱敏，保证手牌/小丑的公平
+    玩法；仅 ``build_deck_summary()`` 等公开聚合统计使用 ``False`` 读取
+    View Deck 中可见的剩余牌堆属性（仍只做聚合计数，不暴露抽牌顺序）。
+    """
 
     if isinstance(value, PlayCard):
-        if value.face_down:
+        if value.face_down and mask_face_down:
             return PlayCard(
                 index=value.index if index is None else int(index),
                 rank=None,
@@ -244,7 +254,7 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
             edition=value.edition,
             seal=value.seal,
             debuff=value.debuff,
-            face_down=False,
+            face_down=value.face_down,
             highlighted=value.highlighted,
         )
 
@@ -255,7 +265,8 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
         index = int(own_index or 0)
 
     highlighted_value = _get_field(value, "highlighted", False)
-    if _is_face_down(value):
+    is_face_down = _is_face_down(value)
+    if is_face_down and mask_face_down:
         # 入口脱敏：暗牌不读取/不保留任何可推断身份的属性。
         state = _get_field(value, "state", None)
         if state is not None and not highlighted_value:
@@ -315,6 +326,7 @@ def parse_card(value: Any, index: int | None = None) -> PlayCard:
         edition=edition,
         seal=seal,
         debuff=bool(debuff_value),
+        face_down=is_face_down,
         highlighted=bool(highlighted_value),
     )
 
@@ -1514,7 +1526,9 @@ def build_deck_summary(cards: Sequence[Any]) -> dict[str, Any] | None:
     special: Counter[str] = Counter()
 
     for index, value in enumerate(cards):
-        card = parse_card(value, index)
+        # 剩余牌堆在游戏中可通过 View Deck 公开查看；raw.cards.cards 的
+        # state.hidden 只是背面显示状态，不应把聚合统计清零。
+        card = parse_card(value, index, mask_face_down=False)
         if card.enhancement:
             special[
                 _ENHANCEMENT_SPECIAL_KEYS.get(

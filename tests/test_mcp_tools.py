@@ -1633,6 +1633,189 @@ def test_get_state_triggers_overlay_once_after_successful_fetch(
     asyncio.run(scenario())
 
 
+def test_get_state_relaunches_overlay_for_fresh_run_in_reused_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")
+    monkeypatch.setattr(thought_log, "_auto_overlay_attempted", True)
+    popen_calls: list[list[str]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: popen_calls.append(list(args)) or object(),
+    )
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        # 模拟旧会话已尝试拉起、用户关窗后在同一 MCP 进程里开新局。
+        await backend.inner.call("menu")
+        await backend.inner.call("start", {"deck": "RED", "stake": "WHITE"})
+        async with Client(server) as client:
+            fresh = await _ok_state(client, "get_state")
+            assert fresh["state"] == "BLIND_SELECT"
+            assert fresh["round_num"] == 0
+            assert len(popen_calls) == 1
+
+            # 同一新局重复 get_state 不再反复拉起。
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+            # 进入对局中段后，同一局不因用户关窗而每步弹窗。
+            await backend.inner.call("select")
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+            # 换新局（round_num 重新归零）后首次 get_state 再次探测并拉起。
+            await backend.inner.call("menu")
+            await backend.inner.call(
+                "start", {"deck": "BLUE", "stake": "RED"}
+            )
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 2
+
+    asyncio.run(scenario())
+
+
+def test_start_run_force_retries_overlay_for_each_new_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")
+    monkeypatch.setattr(thought_log, "_auto_overlay_attempted", True)
+    popen_calls: list[list[str]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: popen_calls.append(list(args)) or object(),
+    )
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        await backend.inner.call("menu")
+        async with Client(server) as client:
+            state = await _ok_state(client, "start_run")
+            assert state["state"] == "BLIND_SELECT"
+            assert state["round_num"] == 0
+            assert len(popen_calls) == 1
+
+            # 开局后的 get_state 不重复探测。
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+            # 即使本进程早已尝试过，开新局仍会 force_retry 重新拉起。
+            await backend.inner.call("menu")
+            state = await _ok_state(client, "start_run")
+            assert state["round_num"] == 0
+            assert len(popen_calls) == 2
+
+    asyncio.run(scenario())
+
+
+def test_get_state_skips_existing_overlay_then_relaunches_on_new_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")
+    monkeypatch.setattr(thought_log, "_auto_overlay_attempted", False)
+    popen_calls: list[list[str]] = []
+    instance_running = True
+    monkeypatch.setattr(
+        thought_log, "overlay_instance_exists", lambda: instance_running
+    )
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: popen_calls.append(list(args)) or object(),
+    )
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        nonlocal instance_running
+        async with Client(server) as client:
+            # 首次探测发现已有手动打开的悬浮窗：不重复拉起，但记录已探测。
+            await _ok_payload(client, "get_state")
+            assert popen_calls == []
+            assert thought_log._auto_overlay_attempted is True
+
+            # 用户随后关掉悬浮窗：同一局进行中不每步弹窗打扰。
+            instance_running = False
+            await _ok_payload(client, "get_state")
+            assert popen_calls == []
+
+            # 换新局后首次 get_state 重新探测，当前无实例则拉起。
+            await backend.inner.call("menu")
+            await backend.inner.call("start", {"deck": "RED", "stake": "WHITE"})
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_get_state_relaunches_overlay_when_run_progress_rolls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")
+    monkeypatch.setattr(thought_log, "_auto_overlay_attempted", True)
+    popen_calls: list[list[str]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: popen_calls.append(list(args)) or object(),
+    )
+
+    class StubBackend:
+        def __init__(self) -> None:
+            self.payloads = [
+                {"state": "SELECTING_HAND", "ante_num": 2, "round_num": 5},
+                {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 2},
+                {"state": "SELECTING_HAND", "ante_num": 1, "round_num": 3},
+            ]
+
+        async def call(
+            self, method: str, params: dict[str, Any] | None = None
+        ) -> Any:
+            assert method == "gamestate"
+            return self.payloads.pop(0)
+
+    server = create_server(StubBackend())  # type: ignore[arg-type]
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            # 旧局中段：不重新探测。
+            await _ok_payload(client, "get_state")
+            assert popen_calls == []
+
+            # 未看到 round_num=0/MENU，但 ante/round 回退说明已换新局。
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+            # 新局继续推进回合，不再重复探测。
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+
+    asyncio.run(scenario())
+
+
 def test_server_instructions_and_action_tool_thought_schemas() -> None:
     backend = RecordingBackend()
     server = create_server(backend)

@@ -384,6 +384,89 @@ def test_build_deck_summary_counts_suits_ranks_and_nonzero_special() -> None:
     assert build_deck_summary([]) is None
 
 
+def test_build_deck_summary_counts_hidden_deck_and_parse_card_mask_option() -> None:
+    def raw_hidden(
+        rank: str | None,
+        suit: str | None,
+        *,
+        enhancement: str | None = None,
+        edition: str | None = None,
+        seal: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "key": f"hidden_{rank}_{suit}",
+            "value": {"rank": rank, "suit": suit, "effect": ""},
+            "modifier": {
+                "enhancement": enhancement,
+                "edition": edition,
+                "seal": seal,
+            },
+            "state": {"hidden": True, "debuff": True},
+        }
+
+    hidden_cards = [
+        raw_hidden("Ace", "Spades", enhancement="Glass Card", seal="Red Seal"),
+        raw_hidden("King", "Hearts", enhancement="Steel Card"),
+        raw_hidden("Queen", "Hearts", edition="Polychrome"),
+        raw_hidden("7", "Clubs"),
+        raw_hidden("7", "Diamonds"),
+        raw_hidden("4", "Spades", enhancement="Wild Card"),
+        raw_hidden(None, None, enhancement="Stone Card"),
+        raw_hidden("3", "Spades", seal="Blue Seal"),
+    ]
+    assert build_deck_summary(hidden_cards) == {
+        "suits": {"S": 2, "H": 2, "C": 1, "D": 1},
+        "wild": 1,
+        "faces": 2,
+        "aces": 1,
+        "top_ranks": {"7": 2, "A": 1, "K": 1},
+        "ranks": {
+            "A": 1,
+            "K": 1,
+            "Q": 1,
+            "7": 2,
+            "4": 1,
+            "3": 1,
+        },
+        "special": {
+            "blue_seal": 1,
+            "glass": 1,
+            "polychrome": 1,
+            "red_seal": 1,
+            "steel": 1,
+            "stone": 1,
+            "wild": 1,
+        },
+    }
+
+    # 默认 mask_face_down=True 仍严格脱敏；False 仅用于公开牌堆聚合统计。
+    masked = parse_card(hidden_cards[0], 0)
+    assert masked == hand_eval.PlayCard(
+        index=0,
+        rank=None,
+        suit=None,
+        face_down=True,
+    )
+    assert masked.debuff is False
+
+    unmasked = parse_card(hidden_cards[0], 0, mask_face_down=False)
+    assert (unmasked.rank, unmasked.suit) == ("A", "S")
+    assert (unmasked.enhancement, unmasked.seal) == ("GLASS", "RED")
+    assert unmasked.debuff is True and unmasked.face_down is True
+
+    play_card = hand_eval.PlayCard(
+        index=1,
+        rank="K",
+        suit="H",
+        enhancement="STEEL",
+        face_down=True,
+    )
+    assert parse_card(play_card).rank is None
+    unmasked_play_card = parse_card(play_card, mask_face_down=False)
+    assert (unmasked_play_card.rank, unmasked_play_card.enhancement) == ("K", "STEEL")
+    assert unmasked_play_card.face_down is True
+
+
 def test_parse_card_accepts_raw_gamestate_shape_and_rejects_bad_selection() -> None:
     raw = {
         "key": "H_K",

@@ -1557,3 +1557,147 @@ def test_plasma_chip_core_suppresses_xmult_warning_until_pressure(
             boss_score=99_999,
         )
     )
+
+
+def test_deck_summary_counts_hidden_deck_while_hand_and_jokers_stay_masked() -> None:
+    hidden_deck = [
+        _raw_play_card(
+            "Ace",
+            "Spades",
+            enhancement="Glass Card",
+            seal="Red Seal",
+            hidden=True,
+        ),
+        _raw_play_card(
+            "King", "Hearts", enhancement="Steel Card", hidden=True
+        ),
+        _raw_play_card("Queen", "Hearts", edition="Polychrome", hidden=True),
+        _raw_play_card("7", "Clubs", hidden=True),
+        _raw_play_card("7", "Diamonds", hidden=True),
+        _raw_play_card(
+            "4", "Spades", enhancement="Wild Card", hidden=True
+        ),
+        _raw_play_card(
+            None, None, enhancement="Stone Card", hidden=True
+        ),
+        _raw_play_card("3", "Spades", seal="Blue Seal", hidden=True),
+    ]
+    hidden_hand_card = _raw_play_card(
+        "Ace",
+        "Spades",
+        enhancement="Glass Card",
+        edition="Polychrome",
+        seal="Red Seal",
+        hidden=True,
+        highlight=True,
+    )
+    hidden_joker = _raw_joker(
+        "j_cavendish",
+        hidden=True,
+        effect="×3 Mult",
+        edition="Polychrome",
+        sell=9,
+    )
+    raw = RawGameState.model_validate(
+        {
+            "state": "SELECTING_HAND",
+            "cards": {
+                "count": len(hidden_deck),
+                "limit": 0,
+                "cards": hidden_deck,
+            },
+            "hand": {
+                "count": 2,
+                "limit": 8,
+                "cards": [_raw_play_card("9", "Hearts"), hidden_hand_card],
+            },
+            "jokers": {
+                "count": 2,
+                "limit": 5,
+                "cards": [_raw_joker("j_abstract"), hidden_joker],
+            },
+        }
+    )
+    view = StateView.from_raw(raw)
+    assert view.deck_size == 8
+    assert view.deck_summary is not None
+    dumped = view.to_dict()
+    assert dumped["deck_summary"] == {
+        "suits": {"S": 2, "H": 2, "C": 1, "D": 1},
+        "wild": 1,
+        "faces": 2,
+        "aces": 1,
+        "top_ranks": {"7": 2, "A": 1, "K": 1},
+        "ranks": {
+            "A": 1,
+            "K": 1,
+            "Q": 1,
+            "7": 2,
+            "4": 1,
+            "3": 1,
+        },
+        "special": {
+            "blue_seal": 1,
+            "glass": 1,
+            "polychrome": 1,
+            "red_seal": 1,
+            "steel": 1,
+            "stone": 1,
+            "wild": 1,
+        },
+    }
+
+    # 手牌与小丑仍严格脱敏，暗牌不进入 best_plays。
+    assert dumped["hand"][1] == {
+        "i": 1,
+        "rank": "?",
+        "suit": "?",
+        "face_down": True,
+        "highlighted": True,
+    }
+    assert dumped["jokers"][1] == {
+        "i": 1,
+        "name": "Face-down Joker",
+        "face_down": True,
+    }
+    hidden_hand_json = json.dumps(dumped["hand"][1], ensure_ascii=False)
+    hidden_joker_json = json.dumps(dumped["jokers"][1], ensure_ascii=False)
+    for forbidden in (
+        "Ace",
+        "Spades",
+        "Glass",
+        "Polychrome",
+        "Red Seal",
+        "raw_Ace_Spades",
+    ):
+        assert forbidden not in hidden_hand_json
+    for forbidden in (
+        "Cavendish",
+        "j_cavendish",
+        "×3 Mult",
+        "Polychrome",
+    ):
+        assert forbidden not in hidden_joker_json
+    assert view.best_plays is not None
+    assert all(play.indices == [0] for play in view.best_plays)
+
+    all_hidden = StateView.from_raw(
+        RawGameState.model_validate(
+            {
+                "state": "SELECTING_HAND",
+                "cards": {
+                    "count": len(hidden_deck),
+                    "limit": 0,
+                    "cards": hidden_deck,
+                },
+                "hand": {
+                    "count": 1,
+                    "limit": 8,
+                    "cards": [hidden_hand_card],
+                },
+            }
+        )
+    )
+    assert all_hidden.best_plays == []
+    assert all_hidden.deck_summary is not None
+    assert all_hidden.deck_summary.aces == 1
