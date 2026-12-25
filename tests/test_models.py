@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import pytest
@@ -420,7 +421,15 @@ def test_state_view_exposes_best_plays_and_compact_deck_summary() -> None:
     assert all(1 <= len(play.indices) <= 5 for play in view.best_plays)
     dumped = view.to_dict()
     assert "best_plays" in dumped
-    assert set(dumped["best_plays"][0]) <= {"indices", "hand", "est", "clears", "note"}
+    assert set(dumped["best_plays"][0]) <= {
+        "indices",
+        "hand",
+        "est",
+        "clears",
+        "note",
+        "calc",
+    }
+    assert "calc" in dumped["best_plays"][0]
 
     raw = RawGameState.model_validate(
         {
@@ -1062,7 +1071,8 @@ def test_used_vouchers_and_hand_stats_projection() -> None:
     assert view.used_vouchers == ["v_blank", "v_grabber", "v_overstock"]
     assert view.hand_levels == {"Pair": 3}
     assert view.hand_stats is not None
-    assert set(view.hand_stats) == {"Pair", "Flush"}
+    assert set(view.hand_stats) == {"High Card", "Pair", "Flush"}
+    assert view.hand_stats["High Card"].played == 7
     pair = view.hand_stats["Pair"]
     assert (pair.level, pair.chips, pair.mult, pair.played) == (3, 40, 4, 2)
     assert view.hand_stats["Flush"].played_this_round == 2
@@ -1321,6 +1331,8 @@ def test_selecting_hand_best_plays_forwards_plasma_and_raw_hand_data() -> None:
     assert eye_view.best_plays[0].clears is False
     assert eye_view.best_plays[0].note is not None
     assert "The Eye" in eye_view.best_plays[0].note
+    assert eye_view.best_plays[0].calc is None
+    assert "calc" not in eye_view.to_dict()["best_plays"][0]
 
 
 @pytest.mark.parametrize(
@@ -1701,3 +1713,424 @@ def test_deck_summary_counts_hidden_deck_while_hand_and_jokers_stay_masked() -> 
     assert all_hidden.best_plays == []
     assert all_hidden.deck_summary is not None
     assert all_hidden.deck_summary.aces == 1
+
+
+def test_state_view_eval_unmodeled_is_redacted_and_omitted_when_clean() -> None:
+    visible = _selecting_view(
+        [_raw_play_card("9", "Spades")],
+        joker_cards=[
+            _raw_joker("j_misprint", label="Misprint", effect="随机倍率")
+        ],
+    )
+    assert visible.eval_unmodeled == ["Misprint"]
+    dumped = visible.to_dict()
+    assert dumped["eval_unmodeled"] == ["Misprint"]
+    assert dumped["best_plays"][0]["calc"] == "14C×1M"
+
+    hidden_a = _selecting_view(
+        [_raw_play_card("9", "Spades")],
+        joker_cards=[
+            _raw_joker(
+                "j_bloodstone",
+                hidden=True,
+                label="Bloodstone",
+                effect="打出的 红桃牌 有1/2几率 给予X3倍率",
+            )
+        ],
+    )
+    hidden_b = _selecting_view(
+        [_raw_play_card("9", "Spades")],
+        joker_cards=[
+            _raw_joker(
+                "j_misprint",
+                hidden=True,
+                label="Misprint",
+                effect="随机倍率",
+            )
+        ],
+    )
+    assert hidden_a.to_dict() == hidden_b.to_dict()
+    assert hidden_a.eval_unmodeled is None
+    assert "eval_unmodeled" not in hidden_a.to_dict()
+    serialized = json.dumps(hidden_a.to_dict(), ensure_ascii=False)
+    for forbidden in ("Misprint", "Bloodstone", "j_misprint", "j_bloodstone"):
+        assert forbidden not in serialized
+
+    clean = _selecting_view(
+        [_raw_play_card("9", "Spades")],
+        joker_cards=[
+            _raw_joker(
+                "j_jolly",
+                effect="如果打出的牌中 包含对子 +8倍率",
+            ),
+            _raw_joker("j_four_fingers"),
+            _raw_joker(
+                "j_ancient",
+                effect="打出的红桃牌 在计分时 会给予X1.5倍率",
+            ),
+            _raw_joker(
+                "j_abstract",
+                effect="每有一张小丑牌 +3倍率 （当前为+3倍率）",
+            ),
+        ],
+    )
+    assert clean.eval_unmodeled is None
+    assert "eval_unmodeled" not in clean.to_dict()
+
+    shop = StateView.from_raw(
+        RawGameState.model_validate(
+            {
+                "state": "SHOP",
+                "jokers": {
+                    "count": 1,
+                    "limit": 5,
+                    "cards": [
+                        _raw_joker(
+                            "j_misprint",
+                            label="Misprint",
+                            effect="随机倍率",
+                        )
+                    ],
+                },
+            }
+        )
+    )
+    assert shop.eval_unmodeled is None
+    assert "eval_unmodeled" not in shop.to_dict()
+
+
+def test_state_view_bc67392b_ancient_snapshot_projects_calc_and_no_unmodeled() -> None:
+    hand = [
+        _raw_play_card("Queen", "Spades"),
+        _raw_play_card("Jack", "Spades"),
+        _raw_play_card("Jack", "Hearts"),
+        _raw_play_card("T", "Hearts"),
+        _raw_play_card("9", "Clubs"),
+        _raw_play_card("5", "Hearts"),
+        _raw_play_card("4", "Hearts"),
+        _raw_play_card("4", "Clubs"),
+    ]
+    jokers = [
+        _raw_joker(
+            "j_jolly",
+            effect="如果打出的牌中 包含对子 +8倍率",
+            edition="FOIL",
+        ),
+        _raw_joker(
+            "j_four_fingers",
+            effect="所有同花和 顺子都可以 由4张牌组成",
+        ),
+        _raw_joker(
+            "j_wrathful_joker",
+            effect="打出的 黑桃花色牌 在计分时给予+3倍率",
+        ),
+        _raw_joker(
+            "j_abstract",
+            effect="每有一张小丑牌 +3倍率 （当前为+15倍率）",
+        ),
+        _raw_joker(
+            "j_ancient",
+            effect="打出的红桃牌 在计分时 会给予X1.5倍率 回合结束时改变需求花色",
+        ),
+    ]
+    view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "round_num": 7,
+            "ante_num": 5,
+            "money": 19,
+            "deck": "PLASMA",
+            "hands": {
+                "Flush": {
+                    "level": 2,
+                    "chips": 50,
+                    "mult": 6,
+                    "played": 3,
+                    "played_this_round": 0,
+                },
+                "Straight": {
+                    "level": 4,
+                    "chips": 120,
+                    "mult": 13,
+                    "played": 5,
+                    "played_this_round": 0,
+                },
+            },
+            "round": {
+                "chips": 0,
+                "hands_left": 4,
+                "discards_left": 0,
+            },
+            "blinds": {
+                "small": {
+                    "type": "SMALL",
+                    "status": "CURRENT",
+                    "name": "Small Blind",
+                    "score": 22000,
+                }
+            },
+            "hand": {
+                "count": len(hand),
+                "limit": 8,
+                "cards": hand,
+            },
+            "jokers": {
+                "count": len(jokers),
+                "limit": 5,
+                "cards": jokers,
+            },
+        }
+    )
+    assert view.eval_unmodeled is None
+    dumped = view.to_dict()
+    assert "eval_unmodeled" not in dumped
+    assert view.best_plays is not None and view.best_plays
+    top = view.best_plays[0]
+    assert top.indices == [0, 1, 2, 3, 4]
+    assert top.hand == "Straight"
+    assert top.est == 20164
+    assert top.calc == "219C×65.75M→等离子"
+    assert dumped["best_plays"][0]["calc"] == "219C×65.75M→等离子"
+
+
+def _draw_hint_deck_raw() -> list[dict[str, Any]]:
+    ranks = ["2", "3", "5", "6", "7", "9", "T", "J", "Q"]
+    all_ranks = ["2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A"]
+    return (
+        [_raw_play_card(rank, "Hearts") for rank in ranks]
+        + [_raw_play_card(rank, "Spades") for rank in all_ranks]
+        + [_raw_play_card(rank, "Clubs") for rank in all_ranks]
+        + [_raw_play_card(rank, "Diamonds") for rank in all_ranks[:5]]
+    )
+
+
+def _draw_hint_hand_raw(
+    *,
+    hidden_identity: tuple[str, str] | None = None,
+    highlighted_index: int | None = None,
+) -> list[dict[str, Any]]:
+    cards = [
+        _raw_play_card("Ace", "Hearts"),
+        _raw_play_card("King", "Hearts"),
+        _raw_play_card("8", "Hearts"),
+        _raw_play_card("4", "Hearts"),
+        _raw_play_card("9", "Spades"),
+        _raw_play_card("7", "Spades"),
+        _raw_play_card("6", "Clubs"),
+        _raw_play_card("3", "Diamonds"),
+    ]
+    if hidden_identity is not None:
+        rank, suit = hidden_identity
+        cards[3] = _raw_play_card(
+            rank, suit, enhancement="Bonus Card", hidden=True
+        )
+    if highlighted_index is not None:
+        cards[highlighted_index] = _raw_play_card(
+            "4", "Hearts", highlight=True
+        )
+    return cards
+
+
+def _draw_hint_state(
+    *,
+    target_score: int = 10000,
+    discards_left: int = 3,
+    include_cards: bool = True,
+    deck_cards: list[dict[str, Any]] | None = None,
+    hand: list[dict[str, Any]] | None = None,
+    jokers: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "state": "SELECTING_HAND",
+        "deck": "RED",
+        "round": {
+            "chips": 0,
+            "hands_left": 4,
+            "discards_left": discards_left,
+        },
+        "blinds": {
+            "small": {
+                "type": "SMALL",
+                "status": "CURRENT",
+                "name": "Small Blind",
+                "score": target_score,
+            }
+        },
+        "hand": {
+            "count": 8,
+            "limit": 8,
+            "cards": hand if hand is not None else _draw_hint_hand_raw(),
+        },
+        "jokers": {
+            "count": len(jokers or []),
+            "limit": 5,
+            "cards": jokers or [],
+        },
+    }
+    if include_cards:
+        cards = deck_cards if deck_cards is not None else _draw_hint_deck_raw()
+        payload["cards"] = {
+            "count": len(cards),
+            "limit": 0,
+            "cards": cards,
+        }
+    return payload
+
+
+def test_state_view_draw_hints_exposure_and_trigger_conditions() -> None:
+    view = StateView.from_raw(_draw_hint_state())
+    assert view.draw_hints is not None and view.draw_hints
+    flush = next(
+        hint for hint in view.draw_hints if hint.target == "Flush(H)"
+    )
+    assert flush.discard == [4, 5, 6, 7]
+    assert flush.hit_pct == 66
+    assert flush.est_if_hit > 0
+    assert "红桃" in flush.outs
+    dumped = view.to_dict()
+    assert set(dumped["draw_hints"][0]) == {
+        "discard",
+        "target",
+        "outs",
+        "hit_pct",
+        "est_if_hit",
+    }
+    assert dumped["draw_hints"][0]["discard"] == [4, 5, 6, 7]
+
+    # 已有可过关出牌时不再给听牌建议。
+    cleared = StateView.from_raw(_draw_hint_state(target_score=1))
+    assert cleared.best_plays and any(
+        play.clears for play in cleared.best_plays
+    )
+    assert cleared.draw_hints is None
+    assert "draw_hints" not in cleared.to_dict()
+
+    # 没有弃牌次数 / 没有公开牌堆明细 -> 省略。
+    no_discards = StateView.from_raw(
+        _draw_hint_state(discards_left=0)
+    )
+    assert no_discards.draw_hints is None
+    assert "draw_hints" not in no_discards.to_dict()
+    no_cards = StateView.from_raw(_draw_hint_state(include_cards=False))
+    assert no_cards.draw_hints is None
+    assert "draw_hints" not in no_cards.to_dict()
+    empty_cards = StateView.from_raw(_draw_hint_state(deck_cards=[]))
+    assert empty_cards.draw_hints is None
+
+    # 没有任何听牌路线时也省略。
+    no_route_hand = [
+        _raw_play_card("2", "Spades"),
+        _raw_play_card("4", "Hearts"),
+        _raw_play_card("6", "Clubs"),
+        _raw_play_card("8", "Diamonds"),
+        _raw_play_card("T", "Spades"),
+    ]
+    no_route = StateView.from_raw(
+        _draw_hint_state(hand=no_route_hand)
+    )
+    assert no_route.draw_hints is None
+    assert "draw_hints" not in no_route.to_dict()
+
+
+def test_state_view_draw_hints_highlighted_and_hidden_are_fair() -> None:
+    highlighted = StateView.from_raw(
+        _draw_hint_state(
+            hand=_draw_hint_hand_raw(highlighted_index=3)
+        )
+    )
+    assert highlighted.draw_hints is not None
+    flush = next(
+        hint
+        for hint in highlighted.draw_hints
+        if hint.target == "Flush(H)"
+    )
+    assert 3 in flush.discard
+    assert flush.discard == [3, 4, 5, 6, 7]
+
+    four_fingers = [
+        _raw_joker(
+            "j_four_fingers",
+            effect="所有同花和 顺子都可以 由4张牌组成",
+        )
+    ]
+    view_a = StateView.from_raw(
+        _draw_hint_state(
+            hand=_draw_hint_hand_raw(
+                hidden_identity=("4", "Hearts")
+            ),
+            jokers=four_fingers,
+        )
+    )
+    view_b = StateView.from_raw(
+        _draw_hint_state(
+            hand=_draw_hint_hand_raw(
+                hidden_identity=("2", "Spades")
+            ),
+            jokers=four_fingers,
+        )
+    )
+    assert view_a.draw_hints is not None and view_b.draw_hints is not None
+    assert view_a.draw_hints == view_b.draw_hints
+    assert view_a.to_dict()["draw_hints"] == view_b.to_dict()["draw_hints"]
+    hidden_flush = next(
+        hint
+        for hint in view_a.draw_hints
+        if hint.target == "Flush(H)"
+    )
+    assert 3 in hidden_flush.discard
+    assert hidden_flush.hit_pct == round(
+        (1 - math.comb(31, 5) / math.comb(40, 5)) * 100
+    )
+
+
+@pytest.mark.parametrize("state_name", ["SHOP", "SMODS_BOOSTER_OPENED"])
+def test_shop_like_states_include_played_hand_stats(
+    state_name: str,
+) -> None:
+    hands = {
+        "High Card": {
+            "level": 1,
+            "chips": 5,
+            "mult": 1,
+            "played": 7,
+            "played_this_round": 0,
+        },
+        "Pair": {
+            "level": 3,
+            "chips": 40,
+            "mult": 4,
+            "played": 2,
+            "played_this_round": 0,
+        },
+        "Flush": {
+            "level": 1,
+            "chips": 35,
+            "mult": 4,
+            "played": 1,
+            "played_this_round": 0,
+        },
+        "Straight": {
+            "level": 1,
+            "chips": 30,
+            "mult": 4,
+            "played": 0,
+            "played_this_round": 0,
+        },
+    }
+    view = StateView.from_raw(
+        RawGameState.model_validate(
+            {"state": state_name, "hands": hands}
+        )
+    )
+    assert view.hand_stats is not None
+    assert set(view.hand_stats) == {"High Card", "Pair", "Flush"}
+    assert view.hand_stats["High Card"].played == 7
+    assert view.hand_stats["Pair"].chips == 40
+
+    selecting = StateView.from_raw(
+        RawGameState.model_validate(
+            {"state": "SELECTING_HAND", "hands": hands}
+        )
+    )
+    assert selecting.hand_stats is not None
+    assert set(selecting.hand_stats) == {"Pair"}

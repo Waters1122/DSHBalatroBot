@@ -618,13 +618,16 @@ def create_server(
         name="play_cards",
         description=(
             "在 SELECTING_HAND 阶段打出手牌。indices 是当前 hand 的 0-based 索引，"
-            "1~5 张、不可重复；成功后返回出牌后的新状态（可能进入 ROUND_EVAL 或 "
-            "GAME_OVER）。"
+            "1~5 张、不可重复；可选 move_first 指定 indices 中的一张牌，出牌前"
+            "先把它移到最左侧成为第 1 张计分牌（适用于 Hanging Chad / "
+            "Photograph 等，已在最左时自动跳过重排）；成功后返回出牌后的新状态"
+            "（可能进入 ROUND_EVAL 或 GAME_OVER）。"
         ),
     )
     async def play_cards(
         indices: list[int],
         thought: ThoughtText = "",
+        move_first: int | None = None,
     ) -> dict[str, Any]:
         try:
             _, view = await _fetch_state(rpc, overlay_tracker=overlay_tracker)
@@ -634,8 +637,49 @@ def create_server(
                     f"当前状态 {view.state} 不能出牌，需要 SELECTING_HAND",
                 )
             selected = _validate_hand_selection(indices, len(view.hand))
+            if move_first is not None:
+                if isinstance(move_first, bool) or not isinstance(
+                    move_first, int
+                ):
+                    raise ActionError(
+                        "BAD_REQUEST",
+                        f"move_first 必须是非 bool 的整数手牌索引，收到 {move_first!r}",
+                        hint=(
+                            "move_first 用于指定要移到最左侧的首张计分牌，"
+                            "必须是 indices 中的 0-based 整数索引。"
+                        ),
+                    )
+                if move_first not in selected:
+                    raise ActionError(
+                        "BAD_REQUEST",
+                        f"move_first={move_first} 必须在 indices={selected} 中",
+                        hint=(
+                            "move_first 只能选择本次要打出的牌（indices 内）之一，"
+                            "不能指定未打出的手牌。"
+                        ),
+                    )
             _record_thought(view, "play_cards", thought)
-            new_view = await _call_and_view(rpc, "play", {"cards": selected})
+            mapped_selected = selected
+            if (
+                move_first is not None
+                and move_first != min(selected)
+            ):
+                new_order = [move_first] + [
+                    index
+                    for index in range(len(view.hand))
+                    if index != move_first
+                ]
+                await rpc.call("rearrange", {"hand": new_order})
+                position_map = {
+                    old_index: new_index
+                    for new_index, old_index in enumerate(new_order)
+                }
+                mapped_selected = [
+                    position_map[index] for index in selected
+                ]
+            new_view = await _call_and_view(
+                rpc, "play", {"cards": mapped_selected}
+            )
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
             return _handle_exception(exc, operation="play_cards")

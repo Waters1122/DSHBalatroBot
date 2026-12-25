@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pytest
@@ -9,12 +10,15 @@ import pytest
 import hand_eval
 from hand_eval import (
     BestPlay,
+    DrawHint,
     HandEvaluation,
     best_plays,
     build_deck_summary,
     classify_hand,
+    compute_draw_hints,
     evaluate_hand,
     parse_card,
+    unmodeled_scoring_jokers,
 )
 
 
@@ -49,6 +53,7 @@ def J(
     edition: str = "",
     face_down: bool = False,
     rarity: str | None = None,
+    name: str | None = None,
 ) -> dict[str, Any]:
     data: dict[str, Any] = {
         "key": key,
@@ -59,6 +64,8 @@ def J(
     }
     if rarity is not None:
         data["rarity"] = rarity
+    if name is not None:
+        data["name"] = name
     return data
 
 
@@ -1335,3 +1342,1135 @@ def test_real_snapshot_ante8_blueprint_arrowhead_half_wrathful_plasma() -> None:
     # 再加 Half +20 倍率；Plasma floor((226+28)/2)=127，127²=16129。
     assert result.est == 16129
     assert result.clears is True
+
+
+def _bc67392b_jokers() -> list[dict[str, Any]]:
+    return [
+        J(
+            "j_jolly",
+            "如果打出的牌中 包含对子 +8倍率",
+            edition="FOIL",
+        ),
+        J("j_four_fingers", "所有同花和 顺子都可以 由4张牌组成"),
+        J("j_wrathful_joker", "打出的 黑桃花色牌 在计分时给予+3倍率"),
+        J("j_riff_raff", "在选择盲注时 生成2张普通小丑牌 （必须有空间）"),
+        J("j_hallucination", "打开任一补充包时 有1/2几率 生成一张塔罗牌 （必须有空位）"),
+    ]
+
+
+def test_real_snapshot_bc67392b_four_fingers_jolly_plasma() -> None:
+    hand = [
+        C("A", "H"),
+        C("A", "C"),
+        C("T", "H"),
+        C("6", "H"),
+        C("5", "H"),
+    ]
+    jokers = _bc67392b_jokers()
+    result = evaluate_hand(
+        hand,
+        [0, 1, 2, 3, 4],
+        jokers=jokers,
+        deck="PLASMA",
+        need=8000,
+        boss_name="The Fish",
+    )
+    # 四指只让 4 张红桃计分（梅花 A 不计筹码），但整手牌仍包含对子，
+    # 因此 Jolly +8 与 Foil +50 均生效：67+50=117 筹码，4+8=12 倍率，
+    # 等离子 floor((117+12)/2)=64，64²=4096。
+    assert result.hand == "Flush"
+    assert result.est == 4096
+    assert result.calc == "117C×12M→等离子"
+    assert result.clears is False
+    assert unmodeled_scoring_jokers(jokers) == []
+
+
+def test_real_snapshot_bc67392b_four_fingers_straight_best_plays() -> None:
+    hand = [
+        C("A", "S"),
+        C("Q", "H"),
+        C("8", "C"),
+        C("7", "S"),
+        C("6", "D"),
+        C("5", "S"),
+        C("5", "D"),
+        C("2", "D"),
+    ]
+    jokers = _bc67392b_jokers()
+    plays = best_plays(
+        hand,
+        jokers=jokers,
+        hand_levels={"Straight": 2},
+        need=2431,
+        deck="PLASMA",
+    )
+    straight = next(play for play in plays if play.hand == "Straight")
+    assert straight.indices == (2, 3, 4, 5, 6)
+    assert straight.est == 6561
+    assert straight.calc == "141C×21M→等离子"
+    assert straight.clears is True
+    assert plays[0] == straight
+
+    detail = evaluate_hand(
+        hand,
+        [2, 3, 4, 5, 6],
+        jokers=jokers,
+        hand_levels={"Straight": 2},
+        need=2431,
+        deck="PLASMA",
+    )
+    assert (detail.hand, detail.est, detail.clears) == (
+        "Straight",
+        6561,
+        True,
+    )
+    assert detail.calc == "141C×21M→等离子"
+    assert unmodeled_scoring_jokers(jokers) == []
+
+
+def test_real_snapshot_bc67392b_ancient_abstract_plasma() -> None:
+    hand = [
+        C("Q", "S"),
+        C("J", "S"),
+        C("J", "H"),
+        C("T", "H"),
+        C("9", "C"),
+        C("5", "H"),
+        C("4", "H"),
+        C("4", "C"),
+    ]
+    jokers = [
+        J(
+            "j_jolly",
+            "如果打出的牌中 包含对子 +8倍率",
+            edition="FOIL",
+        ),
+        J("j_four_fingers", "所有同花和 顺子都可以 由4张牌组成"),
+        J("j_wrathful_joker", "打出的 黑桃花色牌 在计分时给予+3倍率"),
+        J(
+            "j_abstract",
+            "每有一张小丑牌 +3倍率 （当前为+15倍率）",
+        ),
+        J(
+            "j_ancient",
+            "打出的红桃牌 在计分时 会给予X1.5倍率 回合结束时改变需求花色",
+        ),
+    ]
+    result = evaluate_hand(
+        hand,
+        [0, 1, 2, 3, 4],
+        jokers=jokers,
+        hand_levels={"Straight": 4},
+        deck="PLASMA",
+        need=22000,
+    )
+    # Straight Lv4 = 120C×13M；9/T/J/J/Q 全 5 张计分 = +49C；
+    # 两张黑桃各 +3M、两张红桃各 ×1.5、Jolly 含对子 +8M、Abstract +15M、
+    # Jolly Foil +50C：219C×65.75M，等离子 floor((219+65.75)/2)=142，142²=20164。
+    assert result.hand == "Straight"
+    assert result.est == 20164
+    assert result.calc == "219C×65.75M→等离子"
+    assert result.clears is False
+    assert unmodeled_scoring_jokers(jokers) == []
+
+
+def test_four_fingers_flush_and_straight_scoring_masks() -> None:
+    four = J("j_four_fingers")
+    flush_kicker = [
+        C("A", "H"),
+        C("A", "C"),
+        C("T", "H"),
+        C("6", "H"),
+        C("5", "H"),
+    ]
+    plain = evaluate_hand(
+        flush_kicker, [0, 1, 2, 3, 4], jokers=[four]
+    )
+    assert plain.hand == "Flush"
+    assert plain.est == (35 + 11 + 10 + 6 + 5) * 4 == 268
+    assert plain.calc == "67C×4M"
+    with_jolly = evaluate_hand(
+        flush_kicker,
+        [0, 1, 2, 3, 4],
+        jokers=[four, J("j_jolly")],
+    )
+    assert with_jolly.est == 67 * 12 == 804
+
+    four_card_flush = [
+        C("A", "H"),
+        C("K", "H"),
+        C("9", "H"),
+        C("4", "H"),
+    ]
+    flush_eval = evaluate_hand(
+        four_card_flush, [0, 1, 2, 3], jokers=[four]
+    )
+    assert flush_eval.hand == "Flush"
+    assert flush_eval.est == (35 + 11 + 10 + 9 + 4) * 4 == 276
+
+    four_card_straight = [
+        C("8", "C"),
+        C("7", "S"),
+        C("6", "D"),
+        C("5", "S"),
+    ]
+    straight_eval = evaluate_hand(
+        four_card_straight, [0, 1, 2, 3], jokers=[four]
+    )
+    assert straight_eval.hand == "Straight"
+    assert straight_eval.est == (30 + 8 + 7 + 6 + 5) * 4 == 224
+
+    # 4 张同花与 4 张顺子可以来自不同子集：Straight Flush 计分取两者并集。
+    same_five = evaluate_hand(
+        [C("5", "H"), C("6", "H"), C("7", "H"), C("8", "H"), C("9", "C")],
+        [0, 1, 2, 3, 4],
+        jokers=[four],
+    )
+    assert same_five.hand == "Straight Flush"
+    assert same_five.est == (100 + 35) * 8 == 1080
+
+    union_all = evaluate_hand(
+        [C("5", "H"), C("6", "H"), C("7", "H"), C("K", "H"), C("8", "C")],
+        [0, 1, 2, 3, 4],
+        jokers=[four],
+    )
+    assert union_all.hand == "Straight Flush"
+    assert union_all.est == (100 + 5 + 6 + 7 + 10 + 8) * 8 == 1088
+
+    union_four = evaluate_hand(
+        [C("5", "H"), C("6", "H"), C("7", "H"), C("8", "H"), C("2", "C")],
+        [0, 1, 2, 3, 4],
+        jokers=[four],
+    )
+    assert union_four.hand == "Straight Flush"
+    assert union_four.est == (100 + 5 + 6 + 7 + 8) * 8 == 1008
+
+
+def test_shortcut_supports_gaps_ace_low_high_and_four_fingers() -> None:
+    shortcut = J("j_shortcut", "让顺子可以相隔1个点数组成")
+    four = J("j_four_fingers")
+    gapped = [C("T", "S"), C("8", "H"), C("6", "C"), C("5", "D"), C("3", "S")]
+    assert classify_hand(gapped) == "High Card"
+    gapped_eval = evaluate_hand(
+        gapped, [0, 1, 2, 3, 4], jokers=[shortcut]
+    )
+    assert gapped_eval.hand == "Straight"
+    assert gapped_eval.est == (30 + 10 + 8 + 6 + 5 + 3) * 4 == 248
+    assert gapped_eval.calc == "62C×4M"
+
+    ace_low = [C("A", "S"), C("3", "H"), C("5", "C"), C("7", "D"), C("9", "S")]
+    assert classify_hand(ace_low, jokers=[shortcut]) == "Straight"
+    assert classify_hand(ace_low) == "High Card"
+
+    four_card_ace_high = [C("T", "S"), C("J", "H"), C("Q", "C"), C("A", "D")]
+    assert classify_hand(four_card_ace_high, jokers=[four]) == "High Card"
+    assert (
+        classify_hand(four_card_ace_high, jokers=[four, shortcut])
+        == "Straight"
+    )
+    combined = evaluate_hand(
+        four_card_ace_high, [0, 1, 2, 3], jokers=[four, shortcut]
+    )
+    assert combined.est == (30 + 10 + 10 + 10 + 11) * 4 == 284
+
+
+def test_smeared_merges_suits_for_flush_and_suit_jokers() -> None:
+    smeared = J("j_smeared", "红桃和方片视作同一花色 黑桃和梅花也视作同一花色")
+    red_hand = [
+        C("A", "H"),
+        C("K", "D"),
+        C("8", "H"),
+        C("4", "D"),
+        C("2", "H"),
+    ]
+    assert classify_hand(red_hand) == "High Card"
+    assert classify_hand(red_hand, jokers=[smeared]) == "Flush"
+    red_eval = evaluate_hand(red_hand, [0, 1, 2, 3, 4], jokers=[smeared])
+    assert red_eval.hand == "Flush"
+
+    suit_cases = [
+        ("j_greedy_joker", "H", 56),
+        ("j_lusty_joker", "D", 56),
+        ("j_wrathful_joker", "C", 56),
+        ("j_gluttenous_joker", "S", 56),
+        ("j_arrowhead", "C", 64),
+        ("j_onyx_agate", "S", 112),
+    ]
+    for key, suit, expected in suit_cases:
+        assert evaluate_hand([C("9", suit)], [0], jokers=[J(key)]).est == 14
+        assert (
+            evaluate_hand(
+                [C("9", suit)], [0], jokers=[smeared, J(key)]
+            ).est
+            == expected
+        )
+
+    blackboard_pair = [
+        C("5", "S"),
+        C("5", "H"),
+        C("7", "S"),
+        C("9", "C"),
+    ]
+    assert (
+        evaluate_hand(
+            blackboard_pair,
+            [0, 1],
+            jokers=[smeared, J("j_blackboard")],
+        ).est
+        == 120
+    )
+    red_held = [
+        C("5", "S"),
+        C("5", "H"),
+        C("7", "H"),
+        C("9", "D"),
+    ]
+    assert (
+        evaluate_hand(
+            red_held, [0, 1], jokers=[smeared, J("j_blackboard")]
+        ).est
+        == 40
+    )
+
+
+def test_ancient_idol_dynamic_targets_copies_and_smeared() -> None:
+    ancient_cn = "打出的红桃牌 在计分时 会给予X1.5倍率 回合结束时改变需求花色"
+    ancient_en = "Each played card with Heart suit gives X1.5 Mult when scored"
+    for effect in (ancient_cn, ancient_en):
+        result = evaluate_hand(
+            [C("9", "H")], [0], jokers=[J("j_ancient", effect)]
+        )
+        assert result.est == 21
+        assert result.calc == "14C×1.5M"
+        copied = evaluate_hand(
+            [C("9", "H")],
+            [0],
+            jokers=[J("j_blueprint"), J("j_ancient", effect)],
+        )
+        assert copied.est == 32
+        assert copied.calc == "14C×2.25M"
+        brainstorm = evaluate_hand(
+            [C("9", "H")],
+            [0],
+            jokers=[J("j_ancient", effect), J("j_brainstorm")],
+        )
+        assert brainstorm.est == 32
+
+    idol_cn = "每张打出的 红桃A 在计分时给予 X2倍率"
+    idol_en = "Each played Ace of Hearts gives X2 Mult when scored"
+    for effect in (idol_cn, idol_en):
+        result = evaluate_hand(
+            [C("A", "H")], [0], jokers=[J("j_idol", effect)]
+        )
+        assert result.est == 32
+        assert result.calc == "16C×2M"
+        copied = evaluate_hand(
+            [C("A", "H")],
+            [0],
+            jokers=[J("j_blueprint"), J("j_idol", effect)],
+        )
+        assert copied.est == 64
+        assert copied.calc == "16C×4M"
+
+    # 未计分的踢脚红桃 A 不触发 The Idol。
+    kicker = evaluate_hand(
+        [C("9", "S"), C("9", "H"), C("A", "H")],
+        [0, 1, 2],
+        jokers=[J("j_idol", idol_cn)],
+    )
+    assert kicker.est == 56
+    assert kicker.calc == "28C×2M"
+
+    smeared = J("j_smeared")
+    assert (
+        evaluate_hand(
+            [C("9", "D")],
+            [0],
+            jokers=[smeared, J("j_ancient", ancient_cn)],
+        ).est
+        == 21
+    )
+    assert (
+        evaluate_hand(
+            [C("A", "D")],
+            [0],
+            jokers=[smeared, J("j_idol", idol_cn)],
+        ).est
+        == 32
+    )
+
+
+def test_card_sharp_uses_played_this_round_and_copy_jokers() -> None:
+    sharp = J(
+        "j_card_sharp",
+        "如果打出的牌型已经在本回合打出过则X3倍率",
+    )
+    hand = [C("9", "S")]
+    assert evaluate_hand(hand, [0], jokers=[sharp]).est == 14
+    active = evaluate_hand(
+        hand,
+        [0],
+        jokers=[sharp],
+        played_this_round={"High Card": 1},
+    )
+    assert active.est == 42
+    assert active.calc == "14C×3M"
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[sharp],
+            played_this_round={"Pair": 1},
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(
+            hand,
+            [0],
+            jokers=[sharp],
+            played_this_round={"High Card": 0},
+        ).est
+        == 14
+    )
+    copied = evaluate_hand(
+        hand,
+        [0],
+        jokers=[J("j_blueprint"), sharp],
+        played_this_round={"High Card": 1},
+    )
+    assert copied.est == 126
+    assert copied.calc == "14C×9M"
+
+
+def test_pareidolia_treats_non_stone_cards_as_face_cards() -> None:
+    pareidolia = J("j_pareidolia", "所有卡牌均视为人头牌")
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[pareidolia, J("j_smiley", "+5 Mult")],
+        ).est
+        == 84
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")], [0], jokers=[J("j_smiley", "+5 Mult")]
+        ).est
+        == 14
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[pareidolia, J("j_scary_face", "+30 Chips")],
+        ).est
+        == 44
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[pareidolia, J("j_photograph", "First face ×2")],
+        ).est
+        == 28
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[pareidolia, J("j_sock_and_buskin", "")],
+        ).est
+        == 23
+    )
+    assert (
+        evaluate_hand(
+            [C("9", "S")],
+            [0],
+            jokers=[J("j_sock_and_buskin", "")],
+        ).est
+        == 14
+    )
+    # 石头牌不是人头牌，不触发人脸相关小丑。
+    stone = evaluate_hand(
+        [C(None, None, enhancement="Stone")],
+        [0],
+        jokers=[
+            pareidolia,
+            J("j_scary_face", "+30 Chips"),
+            J("j_smiley", "+5 Mult"),
+            J("j_photograph", "First face ×2"),
+        ],
+    )
+    assert stone.est == 55
+    assert stone.calc == "55C×1M"
+
+
+def test_raised_fist_held_lowest_ties_debuff_hidden_and_retriggers() -> None:
+    pair = [C("5", "S"), C("5", "H")]
+    raised = J("j_raised_fist", "将留在手牌中点数最小牌点数的两倍加到倍率上")
+    base = evaluate_hand(
+        pair + [C("2", "S"), C("3", "C")],
+        [0, 1],
+        jokers=[raised],
+    )
+    assert base.est == 20 * (2 + 4) == 120
+    assert base.calc == "20C×6M"
+
+    tie_debuffed = evaluate_hand(
+        pair + [C("2", "S"), C("2", "H", debuff=True)],
+        [0, 1],
+        jokers=[raised],
+    )
+    assert tie_debuffed.est == 40
+    tie_debuffed_left = evaluate_hand(
+        pair + [C("2", "S", debuff=True), C("2", "H")],
+        [0, 1],
+        jokers=[raised],
+    )
+    assert tie_debuffed_left.est == 120
+
+    hidden = evaluate_hand(
+        pair + [C("2", "S"), C("A", "C", face_down=True)],
+        [0, 1],
+        jokers=[raised],
+    )
+    assert hidden.est == 40
+
+    stone_and_three = evaluate_hand(
+        pair + [C(None, None, enhancement="Stone"), C("3", "H")],
+        [0, 1],
+        jokers=[raised],
+    )
+    assert stone_and_three.est == 20 * (2 + 6) == 160
+
+    mime_red = evaluate_hand(
+        pair + [C("2", "S", seal="RED")],
+        [0, 1],
+        jokers=[raised, J("j_mime")],
+    )
+    assert mime_red.est == 20 * (2 + 12) == 280
+    assert mime_red.calc == "20C×14M"
+
+    copied = evaluate_hand(
+        pair + [C("2", "S")],
+        [0, 1],
+        jokers=[J("j_blueprint"), raised],
+    )
+    assert copied.est == 20 * (2 + 8) == 200
+    assert copied.calc == "20C×10M"
+
+
+def test_calc_formats_numbers_and_is_omitted_on_boss_zero() -> None:
+    assert evaluate_hand([C("9", "S")], [0]).calc == "14C×1M"
+    poly = evaluate_hand([C("9", "S", edition="POLYCHROME")], [0])
+    assert poly.est == 21
+    assert poly.calc == "14C×1.5M"
+    plasma = evaluate_hand(
+        [C("K", "H"), C("Q", "H"), C("T", "H"), C("9", "H"), C("6", "H")],
+        [0, 1, 2, 3, 4],
+        deck="PLASMA",
+    )
+    assert plasma.est == 1764
+    assert plasma.calc == "80C×4M→等离子"
+
+    blocked = evaluate_hand(
+        [C("9", "S")],
+        [0],
+        boss_name="The Eye",
+        played_this_round={"High Card": 1},
+    )
+    assert blocked.est == 0
+    assert blocked.calc is None
+    assert blocked.note is not None and "The Eye" in blocked.note
+
+    assert hand_eval._format_calc_number(34.5) == "34.5"
+    assert hand_eval._format_calc_number(34.50) == "34.5"
+    assert hand_eval._format_calc_number(34.556) == "34.56"
+    assert hand_eval._format_calc_number(31.0) == "31"
+
+
+def test_unmodeled_scoring_jokers_filters_and_masks_fairly() -> None:
+    non_scoring_keys = [
+        "j_riff_raff",
+        "j_hallucination",
+        "j_burglar",
+        "j_golden",
+        "j_credit_card",
+        "j_egg",
+        "j_chaos",
+        "j_drunkard",
+        "j_juggler",
+        "j_troubadour",
+        "j_turtle_bean",
+        "j_cloud_9",
+        "j_rocket",
+        "j_satellite",
+        "j_to_the_moon",
+        "j_delayed_grat",
+        "j_business",
+        "j_reserved_parking",
+        "j_mail",
+        "j_trading",
+        "j_faceless",
+        "j_gift",
+        "j_cartomancer",
+        "j_astronomer",
+        "j_space",
+        "j_dna",
+        "j_sixth_sense",
+        "j_superposition",
+        "j_seance",
+        "j_8_ball",
+        "j_vagabond",
+        "j_midas_mask",
+        "j_luchador",
+        "j_mr_bones",
+        "j_diet_cola",
+        "j_invisible",
+        "j_ring_master",
+        "j_certificate",
+        "j_burnt",
+        "j_perkeo",
+        "j_chicot",
+        "j_todo_list",
+        "j_matador",
+        "j_ticket",
+        "j_rough_gem",
+        "j_oops",
+        "j_hiker",
+        "j_marble",
+        "j_merry_andy",
+    ]
+    assert unmodeled_scoring_jokers([J(key) for key in non_scoring_keys]) == []
+
+    ancient_cn = "打出的红桃牌 在计分时 会给予X1.5倍率 回合结束时改变需求花色"
+    idol_cn = "每张打出的 红桃A 在计分时给予 X2倍率"
+    modeled = [
+        J("j_jolly", "如果打出的牌中 包含对子 +8倍率"),
+        J("j_four_fingers"),
+        J("j_shortcut"),
+        J("j_smeared"),
+        J("j_pareidolia"),
+        J("j_raised_fist"),
+        J("j_ancient", ancient_cn),
+        J("j_idol", idol_cn),
+        J("j_card_sharp"),
+        J("j_blueprint"),
+        J("j_brainstorm"),
+        J("j_bull", "每持有 $1 获得 +2筹码（当前为+60筹码）"),
+        J("j_erosion", "牌组每少一张牌 +4倍率（当前为+12倍率）"),
+        J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+15倍率）"),
+        J(
+            "j_green_joker",
+            "每次出牌，这张小丑牌+1倍率 每次弃牌，这张小丑牌-1倍率 （当前为+9倍）",
+        ),
+        J("j_ceremonial", "将其售价的两倍 永久添加至这张牌的倍率 （当前为+4倍）"),
+        J("j_cavendish", "×3倍率"),
+    ]
+    assert unmodeled_scoring_jokers(modeled) == []
+
+    unknown = [
+        {"key": "j_misprint", "name": "Misprint", "effect": ""},
+        J("j_bloodstone", "打出的 红桃牌 在计分时有1/2几率 给予X3倍率"),
+        {
+            "key": "j_vampire",
+            "name": "Vampire",
+            "effect": "每打出一张计分的增强卡牌 获得X0.1倍率 （当前为X1.5倍率）",
+        },
+        {"key": "j_flower_pot", "name": "Flower Pot", "effect": ""},
+        {"key": "j_seeing_double", "name": "Seeing Double", "effect": ""},
+        {
+            "key": "j_hit_the_road",
+            "name": "Hit the Road",
+            "effect": "本回合中每弃掉一张J获得X0.5倍率（当前为X2倍率）",
+        },
+        {
+            "key": "j_obelisk",
+            "name": "Obelisk",
+            "effect": "连续打出时获得X0.1倍率（当前为X1.5倍率）",
+        },
+        {
+            "key": "j_campfire",
+            "name": "Campfire",
+            "effect": "每售出一张牌获得X0.1倍率（当前为X2倍率）",
+        },
+        {
+            "key": "j_loyalty_card",
+            "name": "Loyalty Card",
+            "effect": "每第7次出牌时给予X4倍率（3/7）",
+        },
+        {"key": "j_triboulet", "name": "Triboulet", "effect": ""},
+        {
+            "key": "j_misprint",
+            "name": "Hidden Misprint",
+            "effect": "随机倍率",
+            "face_down": True,
+        },
+        {
+            "key": "j_cavendish",
+            "label": "Cavendish",
+            "value": {"effect": "×3倍率"},
+            "modifier": {},
+            "state": {"hidden": True},
+        },
+        {
+            "key": "j_misprint",
+            "name": "Debuffed Misprint",
+            "effect": "",
+            "debuff": True,
+        },
+    ]
+    assert unmodeled_scoring_jokers(unknown) == [
+        "Misprint",
+        "j_bloodstone",
+        "Vampire",
+        "Flower Pot",
+        "Seeing Double",
+        "Hit the Road",
+        "Obelisk",
+        "Campfire",
+        "Loyalty Card",
+        "Triboulet",
+    ]
+    # Driver's License 无论激活（16/16）还是未激活（5/16）都已有确定结论。
+    licenses = [
+        J(
+            "j_drivers_license",
+            "如果牌组中至少有16张增强牌，X3倍率（当前为 5/16）",
+            name="Driver's License",
+        ),
+        J(
+            "j_drivers_license",
+            "如果牌组中至少有16张增强牌，X3倍率（当前为0）",
+            name="Driver's License",
+        ),
+        J(
+            "j_drivers_license",
+            "如果牌组中至少有16张增强牌，X3倍率（当前为 16/16）",
+            name="Driver's License",
+        ),
+    ]
+    assert unmodeled_scoring_jokers(licenses) == []
+
+
+_ALL_RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A"]
+
+
+def _flush_draw_deck() -> list[dict[str, Any]]:
+    return (
+        [C(rank, "H") for rank in ["2", "3", "5", "6", "7", "9", "T", "J", "Q"]]
+        + [C(rank, "S") for rank in _ALL_RANKS]
+        + [C(rank, "C") for rank in _ALL_RANKS]
+        + [C(rank, "D") for rank in _ALL_RANKS[:5]]
+    )
+
+
+def test_compute_draw_hints_flush_hypergeometric_and_four_fingers() -> None:
+    hand = [
+        C("A", "H"),
+        C("K", "H"),
+        C("8", "H"),
+        C("4", "H"),
+        C("9", "S"),
+        C("7", "S"),
+        C("6", "C"),
+        C("3", "D"),
+    ]
+    deck = _flush_draw_deck()
+    assert len(deck) == 40
+    hints = compute_draw_hints(
+        hand, deck, discards_left=3, current_best_est=0
+    )
+    flush = next(hint for hint in hints if hint.target == "Flush(H)")
+    assert isinstance(flush, DrawHint)
+    assert flush.discard == (4, 5, 6, 7)
+    expected_pct = round(
+        (1 - math.comb(31, 4) / math.comb(40, 4)) * 100
+    )
+    assert expected_pct == 66
+    assert flush.hit_pct == expected_pct
+    assert "红桃" in flush.outs and "9" in flush.outs
+    assert flush.est_if_hit > 0
+
+    four_hand = [
+        C("A", "H"),
+        C("K", "H"),
+        C("8", "H"),
+        C("9", "S"),
+        C("7", "S"),
+        C("6", "C"),
+        C("3", "D"),
+        C("2", "C"),
+    ]
+    ff_hints = compute_draw_hints(
+        four_hand,
+        deck,
+        jokers=[J("j_four_fingers")],
+        discards_left=3,
+        current_best_est=0,
+    )
+    ff_flush = next(
+        hint for hint in ff_hints if hint.target == "Flush(H)"
+    )
+    assert ff_flush.discard == (3, 4, 5, 6, 7)
+    expected_ff_pct = round(
+        (1 - math.comb(31, 5) / math.comb(40, 5)) * 100
+    )
+    assert expected_ff_pct == 74
+    assert ff_flush.hit_pct == expected_ff_pct
+    assert ff_flush.est_if_hit > 0
+
+
+def test_compute_draw_hints_smeared_flush() -> None:
+    hand = [
+        C("A", "H"),
+        C("K", "D"),
+        C("8", "H"),
+        C("4", "D"),
+        C("9", "S"),
+        C("7", "C"),
+        C("6", "S"),
+        C("3", "C"),
+    ]
+    deck = (
+        [C(rank, "H") for rank in ["2", "3", "5", "6", "7"]]
+        + [C(rank, "D") for rank in ["8", "9", "T", "J"]]
+        + [C(rank, "S") for rank in _ALL_RANKS]
+        + [C(rank, "C") for rank in _ALL_RANKS]
+        + [C(rank, "S") for rank in _ALL_RANKS[:5]]
+    )
+    assert len(deck) == 40
+    hints = compute_draw_hints(
+        hand,
+        deck,
+        jokers=[J("j_smeared")],
+        discards_left=3,
+        current_best_est=0,
+    )
+    red_flush = next(
+        hint for hint in hints if hint.target == "Flush(H/D)"
+    )
+    assert red_flush.discard == (4, 5, 6, 7)
+    assert red_flush.hit_pct == round(
+        (1 - math.comb(31, 4) / math.comb(40, 4)) * 100
+    )
+    assert "红桃/方片" in red_flush.outs
+    assert red_flush.est_if_hit > 0
+
+
+def test_compute_draw_hints_straight_open_ended_four_fingers_shortcut() -> None:
+    hand = [
+        C("5", "S"),
+        C("6", "H"),
+        C("7", "C"),
+        C("8", "D"),
+        C("K", "S"),
+        C("A", "H"),
+        C("Q", "D"),
+        C("K", "C"),
+    ]
+    deck = (
+        [C(rank, suit) for rank in ("4", "9") for suit in "SHCD"]
+        + [
+            C(rank, suit)
+            for rank in _ALL_RANKS
+            if rank not in {"4", "9"}
+            for suit in "SHCD"
+        ][:32]
+    )
+    assert len(deck) == 40
+    hints = compute_draw_hints(
+        hand, deck, discards_left=3, current_best_est=0
+    )
+    straight = next(hint for hint in hints if hint.target == "Straight")
+    assert straight.discard == (4, 5, 6, 7)
+    expected_pct = round(
+        (1 - math.comb(32, 4) / math.comb(40, 4)) * 100
+    )
+    assert expected_pct == 61
+    assert straight.hit_pct == expected_pct
+    assert "4/9" in straight.outs and "8" in straight.outs
+    assert straight.est_if_hit > 0
+
+    four_hand = [
+        C("5", "S"),
+        C("6", "H"),
+        C("7", "C"),
+        C("2", "D"),
+        C("2", "C"),
+        C("K", "D"),
+        C("A", "D"),
+        C("T", "D"),
+    ]
+    ff_hints = compute_draw_hints(
+        four_hand,
+        deck,
+        jokers=[J("j_four_fingers")],
+        discards_left=3,
+        current_best_est=0,
+    )
+    ff_straight = next(
+        hint for hint in ff_hints if hint.target == "Straight"
+    )
+    assert ff_straight.discard == (3, 4, 5, 6, 7)
+    assert ff_straight.hit_pct == round(
+        (1 - math.comb(32, 5) / math.comb(40, 5)) * 100
+    )
+    assert ff_straight.est_if_hit > 0
+
+    shortcut_hand = [
+        C("5", "S"),
+        C("7", "H"),
+        C("9", "C"),
+        C("J", "S"),
+        C("5", "H"),
+        C("7", "C"),
+        C("9", "D"),
+        C("J", "D"),
+    ]
+    shortcut_deck = (
+        [C(rank, suit) for rank in ("3", "K") for suit in "SHCD"]
+        + [
+            C(rank, suit)
+            for rank in _ALL_RANKS
+            if rank not in {"3", "K"}
+            for suit in "SHCD"
+        ][:32]
+    )
+    shortcut_hints = compute_draw_hints(
+        shortcut_hand,
+        shortcut_deck,
+        jokers=[J("j_shortcut")],
+        discards_left=3,
+        current_best_est=0,
+    )
+    shortcut_straight = next(
+        hint for hint in shortcut_hints if hint.target == "Straight"
+    )
+    assert shortcut_straight.discard == (4, 5, 6, 7)
+    shortcut_pct = round(
+        (1 - math.comb(16, 4) / math.comb(40, 4)) * 100
+    )
+    assert shortcut_pct == 98
+    assert shortcut_straight.hit_pct == shortcut_pct
+    assert "3/4/6/8/10/Q/K" in shortcut_straight.outs
+    assert "24" in shortcut_straight.outs
+    assert shortcut_straight.est_if_hit > 0
+
+
+def test_compute_draw_hints_full_house_and_trips_routes() -> None:
+    hand = [
+        C("5", "S"),
+        C("5", "H"),
+        C("K", "C"),
+        C("K", "D"),
+        C("2", "S"),
+        C("3", "H"),
+        C("7", "C"),
+        C("9", "D"),
+    ]
+    deck = (
+        [C("5", "C"), C("5", "D"), C("K", "S"), C("K", "H")]
+        + [
+            C(rank, suit)
+            for rank in _ALL_RANKS
+            if rank not in {"5", "K"}
+            for suit in "SHCD"
+        ][:36]
+    )
+    assert len(deck) == 40
+    hints = compute_draw_hints(
+        hand, deck, discards_left=3, current_best_est=0
+    )
+    full_house = next(
+        hint for hint in hints if hint.target == "Full House"
+    )
+    assert full_house.discard == (4, 5, 6, 7)
+    expected_pct = round(
+        (1 - math.comb(36, 4) / math.comb(40, 4)) * 100
+    )
+    assert expected_pct == 36
+    assert full_house.hit_pct == expected_pct
+    assert "5/K" in full_house.outs
+    assert full_house.est_if_hit > 0
+
+    trips_hand = [
+        C("5", "S"),
+        C("5", "H"),
+        C("5", "C"),
+        C("2", "S"),
+        C("3", "H"),
+        C("7", "C"),
+        C("9", "D"),
+        C("J", "S"),
+    ]
+    # 无剩余 5，四条路线不存在；其余点数有充足对子，追葫芦。
+    pair_deck = [
+        C(rank, suit)
+        for rank in _ALL_RANKS
+        if rank != "5"
+        for suit in "SHCD"
+    ][:24]
+    pair_deck += [
+        C(rank, suit)
+        for rank, suit in [
+            ("2", "S"),
+            ("3", "H"),
+            ("7", "C"),
+            ("9", "D"),
+            ("J", "S"),
+            ("Q", "C"),
+        ]
+    ]
+    assert len(pair_deck) == 30
+    trips_hints = compute_draw_hints(
+        trips_hand,
+        pair_deck,
+        discards_left=3,
+        current_best_est=0,
+    )
+    trips_house = next(
+        hint for hint in trips_hints if hint.target == "Full House"
+    )
+    assert trips_house.discard == (3, 4, 5, 6, 7)
+    assert trips_house.hit_pct >= 15
+    assert "对子" in trips_house.outs
+    assert trips_house.est_if_hit > 0
+
+    small_deck = [C("5", "D"), C("5", "H")] + [
+        C(rank, "S")
+        for rank in ["2", "3", "4", "6", "7", "8", "9", "T"]
+    ]
+    assert len(small_deck) == 10
+    four_hints = compute_draw_hints(
+        trips_hand,
+        small_deck,
+        discards_left=3,
+        current_best_est=0,
+    )
+    four_kind = next(
+        hint for hint in four_hints if hint.target == "Four of a Kind"
+    )
+    assert four_kind.discard == (3, 4, 5, 6, 7)
+    assert four_kind.hit_pct == round(
+        (1 - math.comb(8, 5) / math.comb(10, 5)) * 100
+    )
+    assert four_kind.hit_pct == 78
+    assert four_kind.est_if_hit > 0
+
+
+def test_compute_draw_hints_highlighted_forced_discard_and_hidden_fairness() -> None:
+    deck = _flush_draw_deck()
+    four = J("j_four_fingers")
+
+    hand = [
+        C("A", "H"),
+        C("K", "H"),
+        C("8", "H"),
+        C("4", "H", highlighted=True),
+        C("9", "S"),
+        C("7", "S"),
+        C("6", "C"),
+        C("3", "D"),
+    ]
+    hints = compute_draw_hints(
+        hand,
+        deck,
+        discards_left=3,
+        current_best_est=0,
+    )
+    flush = next(hint for hint in hints if hint.target == "Flush(H)")
+    assert 3 in flush.discard
+    assert flush.discard == (3, 4, 5, 6, 7)
+    assert 0 not in flush.discard and 1 not in flush.discard
+    assert 2 not in flush.discard
+    assert flush.hit_pct == round(
+        (
+            1
+            - (
+                math.comb(31, 5)
+                + 9 * math.comb(31, 4)
+            )
+            / math.comb(40, 5)
+        )
+        * 100
+    )
+
+    forced_hand = [
+        C("A", "H"),
+        C("8", "H"),
+        C("2", "S"),
+        C("3", "C"),
+        C("4", "D"),
+        C("5", "S"),
+        C("6", "C"),
+        C("K", "S", highlighted=True),
+    ]
+    forced_hints = compute_draw_hints(
+        forced_hand,
+        deck,
+        jokers=[four],
+        discards_left=3,
+        current_best_est=0,
+    )
+    forced_flush = next(
+        hint for hint in forced_hints if hint.target == "Flush(H)"
+    )
+    assert forced_flush.discard == (2, 3, 4, 5, 7)
+    assert 7 in forced_flush.discard and len(forced_flush.discard) == 5
+    assert forced_flush.hit_pct == round(
+        (
+            1
+            - (
+                math.comb(31, 5)
+                + 9 * math.comb(31, 4)
+            )
+            / math.comb(40, 5)
+        )
+        * 100
+    )
+
+    hidden_a = [
+        C("A", "H"),
+        C("K", "H"),
+        C("8", "H"),
+        C("4", "H", face_down=True),
+        C("9", "S"),
+        C("7", "S"),
+        C("6", "C"),
+        C("3", "D"),
+    ]
+    hidden_b = list(hidden_a)
+    hidden_b[3] = C(
+        "2",
+        "S",
+        enhancement="BONUS",
+        seal="RED",
+        face_down=True,
+    )
+    hints_a = compute_draw_hints(
+        hidden_a,
+        deck,
+        jokers=[four],
+        discards_left=3,
+        current_best_est=0,
+    )
+    hints_b = compute_draw_hints(
+        hidden_b,
+        deck,
+        jokers=[four],
+        discards_left=3,
+        current_best_est=0,
+    )
+    assert hints_a == hints_b
+    hidden_flush = next(
+        hint for hint in hints_a if hint.target == "Flush(H)"
+    )
+    assert 3 in hidden_flush.discard
+    assert hidden_flush.hit_pct == round(
+        (1 - math.comb(31, 5) / math.comb(40, 5)) * 100
+    )
+    assert compute_draw_hints(
+        hand, deck, discards_left=0, current_best_est=0
+    ) == []

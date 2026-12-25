@@ -2203,3 +2203,80 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
     assert root_thoughts_after == root_thoughts_before, (
         "stdio 测试不应改动项目根目录的 live_thoughts.jsonl"
     )
+
+
+def test_play_cards_move_first_rearranges_and_maps_selected_indices() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "play_cards",
+                {
+                    "indices": [0, 1, 2, 3, 4],
+                    "move_first": 2,
+                    "thought": "把红桃 Q 移到最左侧再出牌",
+                },
+            )
+            assert state["state"] == "ROUND_EVAL"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("rearrange", {"hand": [2, 0, 1, 3, 4, 5, 6, 7]}),
+                ("play", {"cards": [1, 2, 0, 3, 4]}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_play_cards_move_first_skips_rearrange_when_already_leftmost() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "play_cards",
+                {"indices": [0, 1, 2, 3, 4], "move_first": 0},
+            )
+            assert state["state"] == "ROUND_EVAL"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("play", {"cards": [0, 1, 2, 3, 4]}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_play_cards_move_first_must_be_selected_without_writes() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            error = await _assert_blocked(
+                client,
+                backend,
+                "play_cards",
+                {"indices": [0, 1], "move_first": 2},
+                expected_code="BAD_REQUEST",
+                message_part="move_first",
+            )
+            assert "indices" in f"{error['message']} {error.get('hint', '')}"
+            assert backend.writes() == []
+
+    asyncio.run(scenario())
+
+
+def test_play_cards_tool_description_mentions_move_first() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            tools = await client.list_tools()
+            play = next(tool for tool in tools if tool.name == "play_cards")
+            assert "move_first" in (play.description or "")
+            properties = play.input_schema.get("properties", {})
+            assert "move_first" in properties
+            assert properties["move_first"]["default"] is None
+
+    asyncio.run(scenario())

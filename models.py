@@ -20,11 +20,13 @@ from joker_data import (
 from hand_eval import (
     best_plays as compute_best_plays,
     build_deck_summary,
+    compute_draw_hints,
     is_psychic_boss,
     normalize_edition,
     normalize_enhancement,
     normalize_rank,
     normalize_seal,
+    unmodeled_scoring_jokers,
 )
 
 
@@ -350,6 +352,20 @@ class BestPlayView(BaseModel):
     est: int
     clears: bool
     note: str | None = None
+    calc: str | None = Field(
+        default=None,
+        description="极简估分算式（如 106C×31M 或 106C×31M→等离子）；规则判 0 分时省略。",
+    )
+
+
+class DrawHintView(BaseModel):
+    """推荐弃牌听牌路线；hit_pct 为基于公开牌堆分布的超几何命中率。"""
+
+    discard: list[int]
+    target: str
+    outs: str
+    hit_pct: int
+    est_if_hit: int
 
 
 class DeckSummaryView(BaseModel):
@@ -793,6 +809,20 @@ class StateView(BaseModel):
         default=None,
         description="仅 SELECTING_HAND：前 4 个最有价值的合法候选出牌组合；est 为保守估算分数，不是实际结算保证。",
     )
+    eval_unmodeled: list[str] | None = Field(
+        default=None,
+        description=(
+            "仅 SELECTING_HAND 且存在未建模的计分相关小丑时，列出其名称；"
+            "空列表时省略。"
+        ),
+    )
+    draw_hints: list[DrawHintView] | None = Field(
+        default=None,
+        description=(
+            "仅 SELECTING_HAND 且还有弃牌次数、牌堆非空、当前没有可过关出牌时，"
+            "给出至多 3 条基于公开牌堆分布的听牌/弃牌建议；为空时省略。"
+        ),
+    )
     alerts: list[str] | None = Field(
         default=None, description="当前值得优先处理的一行提醒；没有提醒时省略。"
     )
@@ -901,12 +931,14 @@ class StateView(BaseModel):
         ox_boss = upcoming_boss_name == "the ox"
         rule_boss = upcoming_boss_name in {"the eye", "the mouth"}
         hand_stats: dict[str, HandStatView] = {}
+        shop_like_state = state_name in {"SHOP", "SMODS_BOOSTER_OPENED"}
         for name, info in raw.hands.items():
             if not (
                 info.level > 1
                 or info.played_this_round > 0
                 or rule_boss
                 or (ox_boss and info.played > 0)
+                or (shop_like_state and info.played > 0)
             ):
                 continue
             hand_stats[name] = HandStatView(
@@ -935,6 +967,8 @@ class StateView(BaseModel):
         ]
 
         best_play_views: list[BestPlayView] | None = None
+        eval_unmodeled: list[str] | None = None
+        draw_hint_views: list[DrawHintView] | None = None
         if state_name == "SELECTING_HAND":
             need: int | float | None = None
             if blind_target is not None:
@@ -944,6 +978,14 @@ class StateView(BaseModel):
                 if current_blind == "boss" and "boss" in blind_views
                 else None
             )
+            hand_base_scores = {
+                name: (info.chips, info.mult)
+                for name, info in raw.hands.items()
+            }
+            played_this_round = {
+                name: info.played_this_round
+                for name, info in raw.hands.items()
+            }
             evaluations = compute_best_plays(
                 hand_views,
                 hand_levels=hand_levels,
@@ -956,14 +998,8 @@ class StateView(BaseModel):
                 deck_size=(
                     raw.cards.count if raw.cards is not None else None
                 ),
-                hand_base_scores={
-                    name: (info.chips, info.mult)
-                    for name, info in raw.hands.items()
-                },
-                played_this_round={
-                    name: info.played_this_round
-                    for name, info in raw.hands.items()
-                },
+                hand_base_scores=hand_base_scores,
+                played_this_round=played_this_round,
                 limit=4,
             )
             best_play_views = [
@@ -973,9 +1009,50 @@ class StateView(BaseModel):
                     est=item.est,
                     clears=item.clears,
                     note=item.note,
+                    calc=item.calc,
                 )
                 for item in evaluations
             ]
+            unmodeled = unmodeled_scoring_jokers(joker_views)
+            eval_unmodeled = unmodeled or None
+            if (
+                raw.round.discards_left > 0
+                and raw.cards is not None
+                and len(raw.cards.cards) > 0
+                and not any(
+                    play.clears for play in best_play_views
+                )
+            ):
+                hints = compute_draw_hints(
+                    hand_views,
+                    raw.cards.cards,
+                    hand_levels=hand_levels,
+                    jokers=joker_views,
+                    need=need,
+                    boss_name=boss_name,
+                    deck=raw.deck,
+                    discards_left=raw.round.discards_left,
+                    hands_left=raw.round.hands_left,
+                    deck_size=raw.cards.count,
+                    hand_base_scores=hand_base_scores,
+                    played_this_round=played_this_round,
+                    current_best_est=max(
+                        (play.est for play in best_play_views),
+                        default=0,
+                    ),
+                    limit=3,
+                )
+                if hints:
+                    draw_hint_views = [
+                        DrawHintView(
+                            discard=list(hint.discard),
+                            target=hint.target,
+                            outs=hint.outs,
+                            hit_pct=hint.hit_pct,
+                            est_if_hit=hint.est_if_hit,
+                        )
+                        for hint in hints
+                    ]
 
         deck_summary_view: DeckSummaryView | None = None
         if (
@@ -1049,6 +1126,8 @@ class StateView(BaseModel):
             hand_stats=hand_stats or None,
             used_vouchers=used_vouchers,
             best_plays=best_play_views,
+            eval_unmodeled=eval_unmodeled,
+            draw_hints=draw_hint_views,
             alerts=alerts or None,
         )
 

@@ -348,6 +348,9 @@ class _JokerInfo:
     parsed_chips: float = 0.0
     parsed_mult: float = 0.0
     parsed_xmult: float | None = None
+    target_suit: str | None = None
+    target_rank: str | None = None
+    dynamic_xmult: float | None = None
 
 
 def _normalize_effect_text(effect: Any) -> str:
@@ -373,7 +376,7 @@ def _unit_kind(unit: str | None) -> str | None:
     value = unit.strip().lower()
     if value in {"筹码", "chip", "chips"}:
         return "chips"
-    if value in {"倍率", "mult"}:
+    if value in {"倍率", "倍", "mult"}:
         return "mult"
     return None
 
@@ -448,7 +451,7 @@ def _parse_effect_bonus(
             continue
 
         plus_match = re.fullmatch(
-            r"\+(\d+(?:\.\d+)?)(筹码|Chips?|倍率|Mult)?",
+            r"\+(\d+(?:\.\d+)?)(筹码|Chips?|倍率|倍|Mult)?",
             cleaned,
             flags=re.IGNORECASE,
         )
@@ -467,7 +470,7 @@ def _parse_effect_bonus(
             continue
 
         times_match = re.fullmatch(
-            r"[×xX*](\d+(?:\.\d+)?)(倍率|Mult)?",
+            r"[×xX*](\d+(?:\.\d+)?)(倍率|倍|Mult)?",
             cleaned,
             flags=re.IGNORECASE,
         )
@@ -486,7 +489,7 @@ def _parse_effect_bonus(
     # 没有括号时只接受整段就是简单数值的写法，避免解析条件型长句中的公式。
     stripped = text.rstrip(" .。")
     plus = re.fullmatch(
-        r"\+\s*(\d+(?:\.\d+)?)\s*(筹码|Chips?|倍率|Mult)?",
+        r"\+\s*(\d+(?:\.\d+)?)\s*(筹码|Chips?|倍率|倍|Mult)?",
         stripped,
         flags=re.IGNORECASE,
     )
@@ -504,7 +507,7 @@ def _parse_effect_bonus(
         return 0.0, 0.0, None
 
     times = re.fullmatch(
-        r"[×xX*]\s*(\d+(?:\.\d+)?)\s*(倍率|Mult)?",
+        r"[×xX*]\s*(\d+(?:\.\d+)?)\s*(倍率|倍|Mult)?",
         stripped,
         flags=re.IGNORECASE,
     )
@@ -513,6 +516,108 @@ def _parse_effect_bonus(
         if number > 1:
             return 0.0, 0.0, number
     return 0.0, 0.0, None
+
+
+_CN_SUIT_TERMS: tuple[tuple[str, str], ...] = (
+    ("红桃", "H"),
+    ("红心", "H"),
+    ("方片", "D"),
+    ("方块", "D"),
+    ("梅花", "C"),
+    ("黑桃", "S"),
+)
+_EN_SUIT_RE = re.compile(
+    r"\b(hearts?|diamonds?|clubs?|spades?)\b", flags=re.IGNORECASE
+)
+_CN_IDOL_RE = re.compile(
+    r"(红桃|红心|方片|方块|梅花|黑桃)\s*(10|[2-9]|[AJKQ])(?![0-9A-Za-z])",
+    flags=re.IGNORECASE,
+)
+_EN_IDOL_RE = re.compile(
+    r"\b(Ace|King|Queen|Jack|Ten|10|[AKQJT2-9])\s+of\s+"
+    r"(Hearts?|Diamonds?|Clubs?|Spades?)\b",
+    flags=re.IGNORECASE,
+)
+_RANK_WORDS = {
+    "ace": "A",
+    "a": "A",
+    "king": "K",
+    "k": "K",
+    "queen": "Q",
+    "q": "Q",
+    "jack": "J",
+    "j": "J",
+    "ten": "T",
+    "t": "T",
+    "10": "T",
+    **{str(number): str(number) for number in range(2, 10)},
+}
+
+
+def _suit_code_from_word(word: str) -> str | None:
+    lowered = word.strip().lower()
+    if lowered.startswith("heart") or lowered in {"红桃", "红心"}:
+        return "H"
+    if lowered.startswith("diamond") or lowered in {"方片", "方块"}:
+        return "D"
+    if lowered.startswith("club") or lowered == "梅花":
+        return "C"
+    if lowered.startswith("spade") or lowered == "黑桃":
+        return "S"
+    return None
+
+
+def _parse_suit_from_text(effect: str) -> str | None:
+    text = _normalize_effect_text(effect)
+    if not text:
+        return None
+    for term, code in _CN_SUIT_TERMS:
+        if term in text:
+            return code
+    match = _EN_SUIT_RE.search(text)
+    if match is not None:
+        return _suit_code_from_word(match.group(1))
+    return None
+
+
+def _parse_idol_target(effect: str) -> tuple[str | None, str | None]:
+    """解析 The Idol 当前回合目标牌的花色与点数（兼容中英文文本）。"""
+
+    text = _normalize_effect_text(effect)
+    if not text:
+        return None, None
+    match = _EN_IDOL_RE.search(text)
+    if match is not None:
+        rank = _RANK_WORDS.get(match.group(1).strip().lower())
+        suit = _suit_code_from_word(match.group(2))
+        return suit, rank
+    match = _CN_IDOL_RE.search(text)
+    if match is not None:
+        rank = _RANK_WORDS.get(match.group(2).strip().lower())
+        suit = _suit_code_from_word(match.group(1))
+        return suit, rank
+    return _parse_suit_from_text(text), None
+
+
+def _parse_dynamic_xmult(effect: str, default: float) -> float:
+    text = _normalize_effect_text(effect)
+    for match in re.finditer(r"[×xX*]\s*(\d+(?:\.\d+)?)", text):
+        number = float(match.group(1))
+        if number > 1:
+            return number
+    return default
+
+
+def _driver_license_state_known(effect: str) -> bool:
+    text = _normalize_effect_text(effect)
+    if re.search(r"\d+\s*/\s*\d+", text):
+        return True
+    for match in re.finditer(r"\(([^()]*)\)", text):
+        inner = _CURRENT_PREFIX_RE.sub("", match.group(1).strip())
+        inner = re.sub(r"\s+", "", inner)
+        if re.fullmatch(r"\d+", inner):
+            return True
+    return False
 
 
 def _parse_joker_info(value: Any) -> _JokerInfo:
@@ -552,6 +657,15 @@ def _parse_joker_info(value: Any) -> _JokerInfo:
         else JOKER_RARITIES.get(key)
     )
     chips, mult, xmult = _parse_effect_bonus(effect, key=key)
+    target_suit: str | None = None
+    target_rank: str | None = None
+    dynamic_xmult: float | None = None
+    if key == "j_ancient":
+        target_suit = _parse_suit_from_text(effect)
+        dynamic_xmult = _parse_dynamic_xmult(effect, 1.5)
+    elif key == "j_idol":
+        target_suit, target_rank = _parse_idol_target(effect)
+        dynamic_xmult = _parse_dynamic_xmult(effect, 2.0)
     return _JokerInfo(
         key=key,
         effect=effect,
@@ -562,12 +676,66 @@ def _parse_joker_info(value: Any) -> _JokerInfo:
         parsed_chips=chips,
         parsed_mult=mult,
         parsed_xmult=xmult,
+        target_suit=target_suit,
+        target_rank=target_rank,
+        dynamic_xmult=dynamic_xmult,
     )
 
 
 def _parse_joker(value: Any) -> tuple[str, str, bool]:
     info = _parse_joker_info(value)
     return info.key, info.effect, info.debuff
+
+
+def _joker_name(joker: Any, info: _JokerInfo) -> str:
+    name = _get_field(joker, "name", None)
+    if name is not None:
+        text = str(name).strip()
+        if text:
+            return text
+    return info.key
+
+
+def unmodeled_scoring_jokers(jokers: Sequence[Any]) -> list[str]:
+    """返回当前小丑列表中未被引擎建模、且可能影响计分的小丑名称。
+
+    - 跳过暗面（face_down / state.hidden）与 debuff 小丑，绝不读取或泄露暗面身份；
+    - 跳过全部已建模小丑、可解析当前确定数值的小丑以及纯经济/生成/功能类小丑；
+    - 名称优先取 ``name``，缺失时回退到 ``key``。
+    """
+
+    unmodeled: list[str] = []
+    for joker in jokers:
+        info = _parse_joker_info(joker)
+        if info.face_down or info.debuff:
+            continue
+        key = info.key.strip()
+        if not key:
+            continue
+        if key in _MODELED_JOKERS:
+            continue
+        if key in _ALWAYS_UNMODELED_SCORING:
+            unmodeled.append(_joker_name(joker, info))
+            continue
+        if key in _NON_SCORING_JOKERS:
+            continue
+        if key == "j_drivers_license":
+            # 激活时 _parse_effect_bonus 已解析出确定 X 倍率；未激活时
+            # effect 中的 X/Y 计数也足以确定它当前不提供倍率。
+            if info.parsed_xmult is not None and info.parsed_xmult > 1:
+                continue
+            if _driver_license_state_known(info.effect):
+                continue
+            unmodeled.append(_joker_name(joker, info))
+            continue
+        if (
+            info.parsed_chips > 0
+            or info.parsed_mult > 0
+            or (info.parsed_xmult is not None and info.parsed_xmult > 1)
+        ):
+            continue
+        unmodeled.append(_joker_name(joker, info))
+    return unmodeled
 
 
 # 静态分类无法说明数值时，唯一有明确通用倍率的一张小丑。
@@ -622,6 +790,8 @@ _PER_CARD_KEYS = frozenset(
         "j_odd_todd",
         "j_fibonacci",
         "j_walkie_talkie",
+        "j_ancient",
+        "j_idol",
     }
 )
 _RETRIGGER_KEYS = frozenset(
@@ -634,14 +804,128 @@ _RETRIGGER_KEYS = frozenset(
         "j_mime",
     }
 )
-_HELD_KEYS = frozenset({"j_baron", "j_shoot_the_moon"})
+_HELD_KEYS = frozenset({"j_baron", "j_shoot_the_moon", "j_raised_fist"})
 _COPY_KEYS = frozenset({"j_blueprint", "j_brainstorm"})
+_RULE_KEYS = frozenset(
+    {"j_four_fingers", "j_shortcut", "j_smeared", "j_pareidolia"}
+)
 _NON_GENERIC_MAIN_KEYS = (
     _PER_CARD_KEYS
     | _RETRIGGER_KEYS
     | _HELD_KEYS
     | _COPY_KEYS
-    | frozenset({"j_splash"})
+    | _RULE_KEYS
+    | frozenset({"j_splash", "j_card_sharp"})
+)
+
+_CONTAINS_MAIN_KEYS = frozenset(
+    {
+        "j_jolly",
+        "j_zany",
+        "j_mad",
+        "j_crazy",
+        "j_droll",
+        "j_sly",
+        "j_wily",
+        "j_clever",
+        "j_devious",
+        "j_crafty",
+        "j_duo",
+        "j_trio",
+        "j_family",
+        "j_order",
+        "j_tribe",
+    }
+)
+_MODELED_JOKERS = frozenset(
+    _NON_GENERIC_MAIN_KEYS
+    | _CONTAINS_MAIN_KEYS
+    | {
+        "j_half",
+        "j_banner",
+        "j_mystic_summit",
+        "j_acrobat",
+        "j_stuntman",
+        "j_joker",
+        "j_gros_michel",
+        "j_cavendish",
+        "j_baseball",
+        "j_blackboard",
+        "j_blue_joker",
+    }
+)
+
+# 非直接计分（经济、生成、手牌/弃牌/重掷、功能类）的小丑。
+_NON_SCORING_JOKERS = frozenset(
+    {
+        "j_8_ball",
+        "j_astronomer",
+        "j_burglar",
+        "j_burnt",
+        "j_business",
+        "j_cartomancer",
+        "j_certificate",
+        "j_chaos",
+        "j_chicot",
+        "j_cloud_9",
+        "j_credit_card",
+        "j_delayed_grat",
+        "j_diet_cola",
+        "j_dna",
+        "j_drunkard",
+        "j_egg",
+        "j_faceless",
+        "j_gift",
+        "j_golden",
+        "j_hallucination",
+        "j_hiker",
+        "j_invisible",
+        "j_juggler",
+        "j_luchador",
+        "j_mail",
+        "j_marble",
+        "j_matador",
+        "j_merry_andy",
+        "j_midas_mask",
+        "j_mr_bones",
+        "j_oops",
+        "j_perkeo",
+        "j_reserved_parking",
+        "j_riff_raff",
+        "j_ring_master",
+        "j_rocket",
+        "j_rough_gem",
+        "j_satellite",
+        "j_seance",
+        "j_sixth_sense",
+        "j_space",
+        "j_superposition",
+        "j_ticket",
+        "j_to_the_moon",
+        "j_todo_list",
+        "j_trading",
+        "j_troubadour",
+        "j_turtle_bean",
+        "j_vagabond",
+    }
+)
+
+# 即使 effect 里偶然带出可解析的当前数值，也属于随机/条件/复杂计分，
+# 仍应提示为未建模。
+_ALWAYS_UNMODELED_SCORING = frozenset(
+    {
+        "j_misprint",
+        "j_bloodstone",
+        "j_vampire",
+        "j_flower_pot",
+        "j_seeing_double",
+        "j_hit_the_road",
+        "j_obelisk",
+        "j_campfire",
+        "j_loyalty_card",
+        "j_triboulet",
+        "j_supernova",
+    }
 )
 
 
@@ -649,8 +933,37 @@ def _hand_contains(hand: str, target: str) -> bool:
     return hand in _HAND_CONTAINS.get(target, frozenset())
 
 
-def _card_matches_suit(card: PlayCard, suit: str) -> bool:
-    return card.enhancement == "WILD" or card.suit == suit
+def _card_matches_suit(
+    card: PlayCard,
+    suit: str,
+    *,
+    smeared: bool = False,
+    flush: bool = False,
+) -> bool:
+    """对齐游戏 ``Card:is_suit`` 的花色判定（含 Wild / Smeared / debuff）。"""
+
+    if card.enhancement == "STONE":
+        return False
+    if not flush and card.debuff:
+        return False
+    if card.enhancement == "WILD":
+        # 同花计算中 debuff 的 Wild 会退回基础花色；非同花计算
+        # 只会在非 debuff 计分牌上触发。
+        if not (flush and card.debuff):
+            return True
+    if card.suit is None:
+        return False
+    if smeared:
+        return (card.suit in {"H", "D"}) == (suit in {"H", "D"})
+    return card.suit == suit
+
+
+def _is_face_card(card: PlayCard, pareidolia: bool) -> bool:
+    if card.enhancement == "STONE":
+        return False
+    if pareidolia:
+        return True
+    return card.rank in FACE_RANKS
 
 
 def _rank_groups(nonstone: Sequence[tuple[int, PlayCard]]) -> dict[str, list[int]]:
@@ -661,112 +974,179 @@ def _rank_groups(nonstone: Sequence[tuple[int, PlayCard]]) -> dict[str, list[int
     return groups
 
 
-def _classify_and_mask(
+def _flush_positions(
     selected: Sequence[PlayCard],
-) -> tuple[str, set[int]]:
+    *,
+    four_fingers: bool,
+    smeared: bool,
+) -> list[int] | None:
+    min_length = 4 if four_fingers else 5
+    if len(selected) < min_length or len(selected) > 5:
+        return None
+    for suit in SUIT_CODES:
+        positions = [
+            position
+            for position, card in enumerate(selected)
+            if _card_matches_suit(
+                card, suit, smeared=smeared, flush=True
+            )
+        ]
+        if len(positions) >= min_length:
+            return positions
+    return None
+
+
+def _straight_positions(
+    nonstone: Sequence[tuple[int, PlayCard]],
+    *,
+    four_fingers: bool,
+    shortcut: bool,
+) -> list[int] | None:
+    min_length = 4 if four_fingers else 5
+    if len(nonstone) < min_length:
+        return None
+    by_rank: dict[int, list[int]] = {}
+    for position, card in nonstone:
+        if card.rank is None or card.rank not in RANK_STRENGTH:
+            continue
+        by_rank.setdefault(RANK_STRENGTH[card.rank], []).append(position)
+
+    collected: list[int] = []
+    straight_length = 0
+    straight = False
+    skipped_rank = False
+    for slot in range(1, 15):
+        rank_id = 14 if slot == 1 else slot
+        if rank_id in by_rank:
+            straight_length += 1
+            skipped_rank = False
+            collected.extend(by_rank[rank_id])
+        elif shortcut and not skipped_rank and slot != 14:
+            skipped_rank = True
+        else:
+            straight_length = 0
+            skipped_rank = False
+            if not straight:
+                collected = []
+            if straight:
+                break
+        if straight_length >= min_length:
+            straight = True
+    if not straight:
+        return None
+    return collected
+
+
+def _analyze_hand(
+    selected: Sequence[PlayCard],
+    *,
+    four_fingers: bool = False,
+    shortcut: bool = False,
+    smeared: bool = False,
+) -> tuple[str, set[int], frozenset[str]]:
     nonstone = [
         (position, card)
         for position, card in enumerate(selected)
         if card.enhancement != "STONE"
     ]
     groups = _rank_groups(nonstone)
-    group_sizes = sorted((len(group) for group in groups.values()), reverse=True)
-    card_count = len(nonstone)
+    group_positions = list(groups.values())
+    sizes = [len(group) for group in group_positions]
+    exact2_groups = [group for group in group_positions if len(group) == 2]
+    exact3_groups = [group for group in group_positions if len(group) == 3]
+    triple_or_more = [group for group in group_positions if len(group) >= 3]
+    four_or_more = [group for group in group_positions if len(group) >= 4]
+    five_groups = [group for group in group_positions if len(group) == 5]
 
-    is_flush = card_count == 5 and any(
-        all(
-            card.enhancement == "WILD" or card.suit == suit
-            for _, card in nonstone
-        )
-        for suit in SUIT_CODES
+    has_pair = any(size >= 2 for size in sizes)
+    has_three = bool(triple_or_more)
+    has_four = bool(four_or_more)
+    has_five = bool(five_groups)
+    has_two_pair = len(exact2_groups) >= 2 or (
+        len(exact3_groups) >= 1 and len(exact2_groups) >= 1
     )
-    is_straight = False
-    straight_ranks = [
-        RANK_STRENGTH[card.rank]
-        for _, card in nonstone
-        if card.rank in RANK_STRENGTH
-    ]
-    if card_count == 5 and len(groups) == 5 and len(straight_ranks) == 5:
-        values = set(straight_ranks)
-        is_straight = max(values) - min(values) == 4 or values == {14, 2, 3, 4, 5}
+    has_full_house = bool(exact3_groups) and bool(exact2_groups)
 
-    has_five = bool(group_sizes) and group_sizes[0] == 5
-    has_full_house = (
-        len(group_sizes) >= 2 and group_sizes[0] == 3 and group_sizes[1] == 2
+    flush_positions = _flush_positions(
+        selected, four_fingers=four_fingers, smeared=smeared
     )
-    if is_flush and has_five:
+    straight_positions = _straight_positions(
+        nonstone, four_fingers=four_fingers, shortcut=shortcut
+    )
+    has_flush = flush_positions is not None
+    has_straight = straight_positions is not None
+
+    present: set[str] = set()
+    if selected:
+        present.add("High Card")
+    if has_pair:
+        present.add("Pair")
+    if has_two_pair:
+        present.add("Two Pair")
+    if has_three:
+        present.add("Three of a Kind")
+    if has_four:
+        present.add("Four of a Kind")
+    if has_five:
+        present.add("Five of a Kind")
+    if has_full_house:
+        present.add("Full House")
+    if has_flush:
+        present.add("Flush")
+    if has_straight:
+        present.add("Straight")
+    if has_flush and has_straight:
+        present.add("Straight Flush")
+    if has_flush and has_full_house:
+        present.add("Flush House")
+    if has_flush and has_five:
+        present.add("Flush Five")
+
+    if has_flush and has_five:
         hand = "Flush Five"
-    elif is_flush and has_full_house:
+        scoring = set(five_groups[0]) if five_groups else set()
+    elif has_flush and has_full_house:
         hand = "Flush House"
+        scoring = set(exact3_groups[0]) | set(exact2_groups[0])
     elif has_five:
         hand = "Five of a Kind"
-    elif is_flush and is_straight:
+        scoring = set(five_groups[0])
+    elif has_flush and has_straight:
         hand = "Straight Flush"
-    elif group_sizes and group_sizes[0] >= 4:
+        scoring = set(flush_positions or ()) | set(straight_positions or ())
+    elif has_four:
         hand = "Four of a Kind"
+        scoring = {pos for group in four_or_more for pos in group}
     elif has_full_house:
         hand = "Full House"
-    elif is_flush:
+        scoring = set(exact3_groups[0]) | set(exact2_groups[0])
+    elif has_flush:
         hand = "Flush"
-    elif is_straight:
+        scoring = set(flush_positions or ())
+    elif has_straight:
         hand = "Straight"
-    elif group_sizes and group_sizes[0] == 3:
+        scoring = set(straight_positions or ())
+    elif has_three:
         hand = "Three of a Kind"
-    elif len(group_sizes) >= 2 and group_sizes[0] == 2 and group_sizes[1] == 2:
+        scoring = {pos for group in triple_or_more for pos in group}
+    elif has_two_pair:
         hand = "Two Pair"
-    elif group_sizes and group_sizes[0] == 2:
+        scoring = {pos for group in exact2_groups for pos in group}
+    elif has_pair:
         hand = "Pair"
+        scoring = set(exact2_groups[0]) if exact2_groups else set()
     else:
         hand = "High Card"
-
-    scoring: set[int] = set()
-    if hand in {
-        "Straight",
-        "Flush",
-        "Straight Flush",
-        "Full House",
-        "Flush House",
-        "Flush Five",
-        "Five of a Kind",
-    }:
-        if hand == "Full House":
-            scoring = {
-                position
-                for group in groups.values()
-                if len(group) >= 2
-                for position in group
-            }
-        else:
-            scoring = {position for position, _ in nonstone}
-    elif hand == "High Card":
         ranked = [
             (RANK_STRENGTH[rank], positions)
             for rank, positions in groups.items()
             if rank in RANK_STRENGTH
         ]
-        if ranked:
-            scoring = set(max(ranked, key=lambda pair: pair[0])[1])
-    elif hand in {"Pair", "Two Pair"}:
-        scoring = {
-            position
-            for group in groups.values()
-            if len(group) == 2
-            for position in group
-        }
-    elif hand == "Three of a Kind":
-        scoring = {
-            position
-            for group in groups.values()
-            if len(group) >= 3
-            for position in group
-        }
-    elif hand == "Four of a Kind":
-        scoring = {
-            position
-            for group in groups.values()
-            if len(group) >= 4
-            for position in group
-        }
+        scoring = (
+            set(max(ranked, key=lambda pair: pair[0])[1])
+            if ranked
+            else set()
+        )
 
     # 石头牌始终参与计分（不参与上方的牌型/点数/花色判定）。
     scoring.update(
@@ -774,17 +1154,43 @@ def _classify_and_mask(
         for position, card in enumerate(selected)
         if card.enhancement == "STONE"
     )
+    return hand, scoring, frozenset(present)
+
+
+def _classify_and_mask(
+    selected: Sequence[PlayCard],
+) -> tuple[str, set[int]]:
+    hand, scoring, _ = _analyze_hand(selected)
     return hand, scoring
 
 
-def classify_hand(cards: Sequence[Any]) -> str:
+def classify_hand(
+    cards: Sequence[Any], *, jokers: Sequence[Any] = ()
+) -> str:
     """返回所选牌的最佳牌型名（如 ``Pair``、``Flush Five``）。"""
 
     parsed = [
         card if isinstance(card, PlayCard) else parse_card(card, index)
         for index, card in enumerate(cards)
     ]
-    return _classify_and_mask(parsed)[0]
+    four_fingers = shortcut = smeared = False
+    if jokers:
+        infos = tuple(_parse_joker_info(joker) for joker in jokers)
+        sources = _resolve_joker_sources(infos)
+        keys = {
+            infos[source].key
+            for source in sources
+            if source is not None and infos[source].key
+        }
+        four_fingers = "j_four_fingers" in keys
+        shortcut = "j_shortcut" in keys
+        smeared = "j_smeared" in keys
+    return _analyze_hand(
+        parsed,
+        four_fingers=four_fingers,
+        shortcut=shortcut,
+        smeared=smeared,
+    )[0]
 
 
 def _apply_scoring_trigger(
@@ -823,6 +1229,7 @@ class HandEvaluation:
     note: str | None = None
     glass_used: int = 0
     high_value_used: int = 0
+    calc: str | None = None
 
 
 @dataclass(frozen=True)
@@ -832,6 +1239,16 @@ class BestPlay:
     est: int
     clears: bool
     note: str | None = None
+    calc: str | None = None
+
+
+@dataclass(frozen=True)
+class DrawHint:
+    discard: tuple[int, ...]
+    target: str
+    outs: str
+    hit_pct: int
+    est_if_hit: int
 
 
 @dataclass(frozen=True)
@@ -986,6 +1403,18 @@ def _apply_joker_edition(
     return chips, mult
 
 
+def _context_rule_flags(
+    context: _EvalContext,
+) -> tuple[bool, bool, bool, bool]:
+    counts = context.key_counts
+    return (
+        counts.get("j_four_fingers", 0) > 0,
+        counts.get("j_shortcut", 0) > 0,
+        counts.get("j_smeared", 0) > 0,
+        counts.get("j_pareidolia", 0) > 0,
+    )
+
+
 def _apply_card_joker_effects(
     context: _EvalContext,
     card: PlayCard,
@@ -995,23 +1424,37 @@ def _apply_card_joker_effects(
     mult: float,
 ) -> tuple[float, float]:
     rank = card.rank
-    is_face = rank in FACE_RANKS
+    _, _, smeared, pareidolia = _context_rule_flags(context)
+    is_face = _is_face_card(card, pareidolia)
     jokers = context.jokers
     for source in context.joker_sources:
         if source is None:
             continue
-        key = jokers[source].key
-        if key == "j_greedy_joker" and _card_matches_suit(card, "D"):
+        info = jokers[source]
+        key = info.key
+        if key == "j_greedy_joker" and _card_matches_suit(
+            card, "D", smeared=smeared
+        ):
             mult += 3
-        elif key == "j_lusty_joker" and _card_matches_suit(card, "H"):
+        elif key == "j_lusty_joker" and _card_matches_suit(
+            card, "H", smeared=smeared
+        ):
             mult += 3
-        elif key == "j_wrathful_joker" and _card_matches_suit(card, "S"):
+        elif key == "j_wrathful_joker" and _card_matches_suit(
+            card, "S", smeared=smeared
+        ):
             mult += 3
-        elif key == "j_gluttenous_joker" and _card_matches_suit(card, "C"):
+        elif key == "j_gluttenous_joker" and _card_matches_suit(
+            card, "C", smeared=smeared
+        ):
             mult += 3
-        elif key == "j_arrowhead" and _card_matches_suit(card, "S"):
+        elif key == "j_arrowhead" and _card_matches_suit(
+            card, "S", smeared=smeared
+        ):
             chips += 50
-        elif key == "j_onyx_agate" and _card_matches_suit(card, "C"):
+        elif key == "j_onyx_agate" and _card_matches_suit(
+            card, "C", smeared=smeared
+        ):
             mult += 7
         elif key == "j_scary_face" and is_face:
             chips += 30
@@ -1031,6 +1474,21 @@ def _apply_card_joker_effects(
         elif key == "j_walkie_talkie" and rank in {"T", "4"}:
             chips += 10
             mult += 4
+        elif key == "j_ancient":
+            if info.target_suit and _card_matches_suit(
+                card, info.target_suit, smeared=smeared
+            ):
+                mult *= info.dynamic_xmult or 1.5
+        elif key == "j_idol":
+            if (
+                info.target_suit
+                and info.target_rank
+                and rank == info.target_rank
+                and _card_matches_suit(
+                    card, info.target_suit, smeared=smeared
+                )
+            ):
+                mult *= info.dynamic_xmult or 2.0
     return chips, mult
 
 
@@ -1043,6 +1501,28 @@ def _apply_held_cards(
     mime_count = context.key_counts.get("j_mime", 0)
     baron_count = context.key_counts.get("j_baron", 0)
     shoot_count = context.key_counts.get("j_shoot_the_moon", 0)
+    raised_fist_count = context.key_counts.get("j_raised_fist", 0)
+    raised_position: int | None = None
+    if raised_fist_count and not any(
+        card.face_down for card in context.cards
+    ):
+        best_strength: int | None = None
+        best_card: PlayCard | None = None
+        for position, card in enumerate(context.cards):
+            if position in selected_set:
+                continue
+            if card.enhancement == "STONE":
+                continue
+            if card.rank is None or card.rank not in RANK_STRENGTH:
+                continue
+            strength = RANK_STRENGTH[card.rank]
+            # 同最低点数取最右侧一张（与游戏 temp_ID >= base.id 一致）。
+            if best_strength is None or strength <= best_strength:
+                best_strength = strength
+                best_card = card
+                raised_position = position
+        if best_card is None or best_card.debuff:
+            raised_position = None
     for position, card in enumerate(context.cards):
         if position in selected_set:
             continue
@@ -1062,6 +1542,22 @@ def _apply_held_cards(
                 mult *= 1.5 ** baron_count
         if card.rank == "Q" and shoot_count:
             mult += 13.0 * shoot_count * held_triggers
+        if (
+            raised_fist_count
+            and raised_position == position
+            and card.rank in RANK_CHIPS
+        ):
+            triggers = (
+                1
+                + mime_count
+                + (1 if card.seal == "RED" else 0)
+            )
+            mult += (
+                2.0
+                * RANK_CHIPS[card.rank]
+                * raised_fist_count
+                * triggers
+            )
     return chips, mult
 
 
@@ -1072,40 +1568,42 @@ def _apply_main_joker_ability(
     *,
     position_index: int,
     hand: str,
+    present_hands: frozenset[str],
     selected_count: int,
     selected_set: set[int],
     chips: float,
     mult: float,
 ) -> tuple[float, float]:
-    if key == "j_jolly" and _hand_contains(hand, "Pair"):
+    _, _, smeared, _ = _context_rule_flags(context)
+    if key == "j_jolly" and "Pair" in present_hands:
         mult += 8
-    elif key == "j_zany" and _hand_contains(hand, "Three of a Kind"):
+    elif key == "j_zany" and "Three of a Kind" in present_hands:
         mult += 12
-    elif key == "j_mad" and _hand_contains(hand, "Two Pair"):
+    elif key == "j_mad" and "Two Pair" in present_hands:
         mult += 10
-    elif key == "j_crazy" and _hand_contains(hand, "Straight"):
+    elif key == "j_crazy" and "Straight" in present_hands:
         mult += 12
-    elif key == "j_droll" and _hand_contains(hand, "Flush"):
+    elif key == "j_droll" and "Flush" in present_hands:
         mult += 10
-    elif key == "j_sly" and _hand_contains(hand, "Pair"):
+    elif key == "j_sly" and "Pair" in present_hands:
         chips += 50
-    elif key == "j_wily" and _hand_contains(hand, "Three of a Kind"):
+    elif key == "j_wily" and "Three of a Kind" in present_hands:
         chips += 100
-    elif key == "j_clever" and _hand_contains(hand, "Two Pair"):
+    elif key == "j_clever" and "Two Pair" in present_hands:
         chips += 80
-    elif key == "j_devious" and _hand_contains(hand, "Straight"):
+    elif key == "j_devious" and "Straight" in present_hands:
         chips += 100
-    elif key == "j_crafty" and _hand_contains(hand, "Flush"):
+    elif key == "j_crafty" and "Flush" in present_hands:
         chips += 80
-    elif key == "j_duo" and _hand_contains(hand, "Pair"):
+    elif key == "j_duo" and "Pair" in present_hands:
         mult *= 2
-    elif key == "j_trio" and _hand_contains(hand, "Three of a Kind"):
+    elif key == "j_trio" and "Three of a Kind" in present_hands:
         mult *= 3
-    elif key == "j_family" and _hand_contains(hand, "Four of a Kind"):
+    elif key == "j_family" and "Four of a Kind" in present_hands:
         mult *= 4
-    elif key == "j_order" and _hand_contains(hand, "Straight"):
+    elif key == "j_order" and "Straight" in present_hands:
         mult *= 3
-    elif key == "j_tribe" and _hand_contains(hand, "Flush"):
+    elif key == "j_tribe" and "Flush" in present_hands:
         mult *= 2
     elif key == "j_half":
         if selected_count <= 3:
@@ -1147,7 +1645,8 @@ def _apply_main_joker_ability(
             if index not in selected_set
         ]
         if not any(card.face_down for card in held) and all(
-            card.enhancement == "WILD" or card.suit in {"S", "C"}
+            _card_matches_suit(card, "S", smeared=smeared, flush=True)
+            or _card_matches_suit(card, "C", smeared=smeared, flush=True)
             for card in held
         ):
             mult *= 3
@@ -1156,6 +1655,9 @@ def _apply_main_joker_ability(
             chips += info.parsed_chips
         elif context.deck_size is not None:
             chips += float(context.deck_size) * 2
+    elif key == "j_card_sharp":
+        if context.played_this_round.get(hand, 0) > 0:
+            mult *= 3
     elif key in _NON_GENERIC_MAIN_KEYS:
         return chips, mult
     elif key in XMULT_JOKERS:
@@ -1176,11 +1678,26 @@ def _apply_main_joker_ability(
     return chips, mult
 
 
+def _format_calc_number(value: float) -> str:
+    rounded = round(float(value), 2)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(int(round(rounded)))
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
 def _evaluate_indexed(
     context: _EvalContext, indices: Sequence[int]
 ) -> HandEvaluation:
     selected = [context.cards[index] for index in indices]
-    hand, scoring = _classify_and_mask(selected)
+    four_fingers, shortcut, smeared, pareidolia = _context_rule_flags(
+        context
+    )
+    hand, scoring, present_hands = _analyze_hand(
+        selected,
+        four_fingers=four_fingers,
+        shortcut=shortcut,
+        smeared=smeared,
+    )
     if context.key_counts.get("j_splash", 0) > 0:
         scoring = set(range(len(selected)))
 
@@ -1237,7 +1754,7 @@ def _evaluate_indexed(
     face_positions = [
         position
         for position in sorted(scoring)
-        if selected[position].rank in FACE_RANKS
+        if _is_face_card(selected[position], pareidolia)
     ]
     first_face_position = face_positions[0] if face_positions else None
     key_counts = context.key_counts
@@ -1253,14 +1770,16 @@ def _evaluate_indexed(
 
     for position in sorted(scoring):
         card = selected[position]
+        if card.debuff:
+            continue
         triggers = 1
-        if card.seal == "RED" and not card.debuff:
+        if card.seal == "RED":
             triggers += 1
         if position == first_scoring_position:
             triggers += 2 * hanging_chad_count
         if card.rank in {"2", "3", "4", "5"}:
             triggers += hack_count
-        if card.rank in FACE_RANKS:
+        if _is_face_card(card, pareidolia):
             triggers += sock_count
         triggers += dusk_count + selzer_count
         for _ in range(triggers):
@@ -1289,6 +1808,7 @@ def _evaluate_indexed(
                     source_info,
                     position_index=position,
                     hand=hand,
+                    present_hands=present_hands,
                     selected_count=len(indices),
                     selected_set=selected_set,
                     chips=chips,
@@ -1299,8 +1819,16 @@ def _evaluate_indexed(
     if context.deck == "PLASMA":
         average = math.floor((chips + mult) / 2)
         est = int(average * average)
+        calc = (
+            f"{_format_calc_number(chips)}C×"
+            f"{_format_calc_number(mult)}M→等离子"
+        )
     else:
         est = int(round(chips * mult))
+        calc = (
+            f"{_format_calc_number(chips)}C×"
+            f"{_format_calc_number(mult)}M"
+        )
     clears = context.need is not None and est >= context.need
     return HandEvaluation(
         hand=hand,
@@ -1309,6 +1837,7 @@ def _evaluate_indexed(
         note=note,
         glass_used=glass_used,
         high_value_used=high_value_used,
+        calc=calc,
     )
 
 
@@ -1368,7 +1897,13 @@ def _maybe_reorder_note(
     ):
         return evaluation
     selected = [context.cards[index] for index in indices]
-    _, scoring = _classify_and_mask(selected)
+    four_fingers, shortcut, smeared, _ = _context_rule_flags(context)
+    _, scoring, _ = _analyze_hand(
+        selected,
+        four_fingers=four_fingers,
+        shortcut=shortcut,
+        smeared=smeared,
+    )
     if context.key_counts.get("j_splash", 0) > 0:
         scoring = set(range(len(selected)))
 
@@ -1510,9 +2045,728 @@ def best_plays(
             est=evaluation.est,
             clears=evaluation.clears,
             note=evaluation.note,
+            calc=evaluation.calc,
         )
         for _, evaluation, indices in ranked[:limit]
     ]
+
+
+_SUIT_CN_NAMES = {"S": "黑桃", "H": "红桃", "C": "梅花", "D": "方片"}
+_STRAIGHT_RANK_BY_VALUE = {
+    1: "A",
+    2: "2",
+    3: "3",
+    4: "4",
+    5: "5",
+    6: "6",
+    7: "7",
+    8: "8",
+    9: "9",
+    10: "T",
+    11: "J",
+    12: "Q",
+    13: "K",
+    14: "A",
+}
+_STRAIGHT_TEMPLATES: dict[tuple[int, bool], tuple[frozenset[str], ...]] = {}
+
+
+def _straight_templates(
+    min_length: int, shortcut: bool
+) -> tuple[frozenset[str], ...]:
+    cached = _STRAIGHT_TEMPLATES.get((min_length, shortcut))
+    if cached is not None:
+        return cached
+    templates: set[frozenset[str]] = set()
+    max_gap = 2 if shortcut else 1
+
+    def walk(sequence: list[int]) -> None:
+        if len(sequence) == min_length:
+            ranks = frozenset(
+                _STRAIGHT_RANK_BY_VALUE[value] for value in sequence
+            )
+            if len(ranks) == min_length:
+                templates.add(ranks)
+            return
+        last = sequence[-1]
+        for nxt in range(last + 1, min(15, last + max_gap + 1)):
+            if nxt == 14 and sequence[0] == 1:
+                continue
+            walk(sequence + [nxt])
+
+    for first in range(1, 15):
+        walk([first])
+    ordered = tuple(
+        sorted(
+            templates,
+            key=lambda ranks: sorted(RANK_STRENGTH[rank] for rank in ranks),
+        )
+    )
+    _STRAIGHT_TEMPLATES[(min_length, shortcut)] = ordered
+    return ordered
+
+
+def _display_rank(rank: str) -> str:
+    return "10" if rank == "T" else rank
+
+
+def _hypergeom_at_least(
+    deck_size: int,
+    successes: int,
+    draws: int,
+    needed: int,
+) -> float:
+    if needed <= 0:
+        return 1.0
+    if deck_size <= 0 or draws <= 0 or draws > deck_size:
+        return 0.0
+    if successes <= 0 or needed > successes or needed > draws:
+        return 0.0
+    total = math.comb(deck_size, draws)
+    if total <= 0:
+        return 0.0
+    lower = max(needed, draws - (deck_size - successes))
+    upper = min(successes, draws)
+    favorable = 0
+    for hits in range(lower, upper + 1):
+        favorable += math.comb(successes, hits) * math.comb(
+            deck_size - successes, draws - hits
+        )
+    return favorable / total
+
+
+def _hypergeom_any_pair(
+    deck_size: int,
+    rank_counts: Mapping[str, int],
+    excluded_rank: str,
+    draws: int,
+) -> float:
+    """抽 draws 张牌时，除 excluded_rank 外任意点数至少成对的精确概率。"""
+
+    if deck_size <= 0 or draws < 2 or draws > deck_size:
+        return 0.0
+    total = math.comb(deck_size, draws)
+    if total <= 0:
+        return 0.0
+    other_counts = [
+        count
+        for rank, count in rank_counts.items()
+        if rank != excluded_rank and count > 0
+    ]
+    # 点数均不超过 1 张的组合数（生成函数 ∏(1 + c_r x)）。
+    distinct = [0] * (draws + 1)
+    distinct[0] = 1
+    for count in other_counts:
+        updated = distinct[:]
+        for chosen in range(draws):
+            if distinct[chosen]:
+                updated[chosen + 1] += distinct[chosen] * count
+        distinct = updated
+    excluded_count = rank_counts.get(excluded_rank, 0)
+    neutral_count = max(
+        0, deck_size - sum(rank_counts.values())
+    )
+    unconstrained = excluded_count + neutral_count
+    no_pair = 0
+    for used_unconstrained in range(
+        0, min(unconstrained, draws) + 1
+    ):
+        no_pair += (
+            math.comb(unconstrained, used_unconstrained)
+            * distinct[draws - used_unconstrained]
+        )
+    pair_ways = max(0, total - no_pair)
+    return min(1.0, pair_ways / total)
+
+
+def _parse_deck_stats(
+    deck_cards: Sequence[Any],
+) -> tuple[int, dict[str, int], int, dict[str, int]]:
+    parsed = [
+        parse_card(card, index, mask_face_down=False)
+        for index, card in enumerate(deck_cards)
+    ]
+    suit_counts = {suit: 0 for suit in SUIT_CODES}
+    rank_counts = {rank: 0 for rank in RANK_STRENGTH}
+    wild_count = 0
+    for card in parsed:
+        if card.enhancement == "STONE":
+            continue
+        if card.enhancement == "WILD":
+            wild_count += 1
+        elif card.suit in suit_counts:
+            suit_counts[card.suit] += 1
+        if card.rank in rank_counts:
+            rank_counts[card.rank] += 1
+    return len(parsed), suit_counts, wild_count, rank_counts
+
+
+def _discard_sort_key(card: PlayCard, position: int) -> tuple[int, int, int]:
+    if card.face_down:
+        return (0, 0, position)
+    if card.debuff:
+        tier = 1
+    elif (
+        card.enhancement in _HIGH_VALUE_ENHANCEMENTS
+        or card.edition in _HIGH_VALUE_EDITIONS
+        or card.seal == "RED"
+    ):
+        tier = 4
+    elif card.enhancement or card.edition or card.seal:
+        tier = 3
+    else:
+        tier = 2
+    rank_value = (
+        RANK_STRENGTH.get(card.rank, 0) if card.rank is not None else 0
+    )
+    return (tier, rank_value, position)
+
+
+def _keep_value_key(card: PlayCard, position: int) -> tuple[int, ...]:
+    high_value = int(
+        card.enhancement in _HIGH_VALUE_ENHANCEMENTS
+        or card.edition in _HIGH_VALUE_EDITIONS
+        or card.seal == "RED"
+    )
+    return (
+        int(not card.debuff),
+        high_value,
+        int(bool(card.enhancement)),
+        int(bool(card.edition)),
+        int(bool(card.seal)),
+        RANK_CHIPS.get(card.rank or "", 0),
+        -position,
+    )
+
+
+def _choose_discard(
+    cards: Sequence[PlayCard],
+    keep_positions: set[int],
+    forced_positions: set[int],
+    max_discard: int = 5,
+) -> tuple[int, ...] | None:
+    if forced_positions & keep_positions:
+        return None
+    candidates = [
+        position
+        for position in range(len(cards))
+        if position not in keep_positions
+    ]
+    if len(forced_positions) > max_discard:
+        return None
+    if not forced_positions.issubset(candidates):
+        return None
+    optional = [
+        position
+        for position in candidates
+        if position not in forced_positions
+    ]
+    optional.sort(
+        key=lambda position: _discard_sort_key(
+            cards[position], position
+        )
+    )
+    remaining = max_discard - len(forced_positions)
+    selected = set(forced_positions)
+    selected.update(optional[:remaining])
+    return tuple(sorted(selected))
+
+
+def _pick_flush_ranks(
+    rank_counts: Mapping[str, int], count: int
+) -> list[str]:
+    if count <= 0:
+        return []
+    picked: list[str] = []
+    ordered = sorted(
+        RANK_STRENGTH,
+        key=lambda rank: (
+            -rank_counts.get(rank, 0),
+            -RANK_STRENGTH[rank],
+            rank,
+        ),
+    )
+    for rank in ordered:
+        if len(picked) >= count:
+            break
+        if rank_counts.get(rank, 0) > 0:
+            picked.append(rank)
+    if len(picked) < count:
+        for rank in sorted(
+            RANK_STRENGTH,
+            key=lambda item: (RANK_STRENGTH[item], item),
+        ):
+            if len(picked) >= count:
+                break
+            if rank not in picked:
+                picked.append(rank)
+    return picked[:count]
+
+
+def _representative_suit(
+    suit_counts: Mapping[str, int], wild_count: int
+) -> str:
+    if wild_count > 0 and not any(suit_counts.values()):
+        return "S"
+    best_suit = SUIT_CODES[0]
+    best_count = -1
+    for suit in SUIT_CODES:
+        count = suit_counts.get(suit, 0)
+        if count > best_count:
+            best_count = count
+            best_suit = suit
+    return best_suit
+
+
+def compute_draw_hints(
+    hand_cards: Sequence[Any],
+    deck_cards: Sequence[Any] = (),
+    *,
+    hand_levels: Mapping[str, int] | None = None,
+    jokers: Sequence[Any] = (),
+    need: int | float | None = None,
+    boss_name: str | None = None,
+    deck: str | None = None,
+    discards_left: int | None = None,
+    hands_left: int | None = None,
+    deck_size: int | None = None,
+    hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
+    played_this_round: Mapping[str, int] | None = None,
+    current_best_est: int | None = None,
+    limit: int = 3,
+) -> list[DrawHint]:
+    """基于公开剩余牌堆分布给出至多 limit 条听牌/弃牌建议。"""
+
+    if discards_left is not None and discards_left <= 0:
+        return []
+    if not deck_cards or limit <= 0:
+        return []
+    if current_best_est is None:
+        current_plays = best_plays(
+            hand_cards,
+            hand_levels=hand_levels,
+            jokers=jokers,
+            need=need,
+            boss_name=boss_name,
+            deck=deck,
+            discards_left=discards_left,
+            hands_left=hands_left,
+            deck_size=deck_size,
+            hand_base_scores=hand_base_scores,
+            played_this_round=played_this_round,
+        )
+        current_best_est = max(
+            (play.est for play in current_plays), default=0
+        )
+    current_best_est = int(current_best_est)
+
+    context = _build_context(
+        hand_cards,
+        hand_levels,
+        jokers,
+        need,
+        boss_name,
+        deck=deck,
+        discards_left=discards_left,
+        hands_left=hands_left,
+        deck_size=deck_size,
+        hand_base_scores=hand_base_scores,
+        played_this_round=played_this_round,
+    )
+    cards = list(context.cards)
+    four_fingers, shortcut, smeared, _ = _context_rule_flags(context)
+    deck_n, suit_counts, wild_count, rank_counts = _parse_deck_stats(
+        deck_cards
+    )
+    if deck_n <= 0:
+        return []
+
+    def estimate(synthetic: Sequence[PlayCard]) -> int:
+        if not synthetic:
+            return 0
+        try:
+            evaluation = evaluate_hand(
+                list(synthetic),
+                list(range(len(synthetic))),
+                hand_levels=hand_levels,
+                jokers=jokers,
+                need=need,
+                boss_name=boss_name,
+                deck=deck,
+                discards_left=discards_left,
+                hands_left=hands_left,
+                deck_size=deck_size,
+                hand_base_scores=hand_base_scores,
+                played_this_round=played_this_round,
+            )
+        except (ValueError, KeyError):
+            return 0
+        return max(0, int(evaluation.est))
+
+    candidates: list[DrawHint] = []
+    forced_positions = {
+        position
+        for position, card in enumerate(cards)
+        if card.highlighted
+    }
+
+    def add_candidate(
+        discard: tuple[int, ...] | None,
+        target: str,
+        outs: str,
+        probability: float,
+        est_if_hit: int,
+    ) -> None:
+        if discard is None:
+            return
+        hit_pct = int(round(probability * 100))
+        if hit_pct < 15:
+            return
+        if est_if_hit <= current_best_est:
+            return
+        candidates.append(
+            DrawHint(
+                discard=discard,
+                target=target,
+                outs=outs,
+                hit_pct=hit_pct,
+                est_if_hit=int(est_if_hit),
+            )
+        )
+
+    eligible_positions = [
+        position
+        for position, card in enumerate(cards)
+        if not card.face_down
+        and not card.highlighted
+        and card.enhancement != "STONE"
+    ]
+
+    # 1) 追同花（支持 Four Fingers / Smeared / Wild）。
+    need_suit_cards = 4 if four_fingers else 5
+    if smeared:
+        suit_groups = [
+            ("H/D", ("H", "D"), "H", "红桃/方片"),
+            ("S/C", ("S", "C"), "S", "黑桃/梅花"),
+        ]
+    else:
+        suit_groups = [
+            (
+                suit,
+                (suit,),
+                suit,
+                _SUIT_CN_NAMES[suit],
+            )
+            for suit in SUIT_CODES
+        ]
+    for label, suits, representative_suit, cn_label in suit_groups:
+        matching_positions = [
+            position
+            for position in eligible_positions
+            if _card_matches_suit(
+                cards[position],
+                representative_suit,
+                smeared=smeared,
+                flush=True,
+            )
+        ]
+        need_more = need_suit_cards - len(matching_positions)
+        if need_more not in (1, 2):
+            continue
+        keep_positions = set(matching_positions)
+        discard = _choose_discard(
+            cards, keep_positions, forced_positions
+        )
+        if discard is None or len(discard) < need_more:
+            continue
+        successes = (
+            sum(suit_counts.get(suit, 0) for suit in suits)
+            + wild_count
+        )
+        probability = _hypergeom_at_least(
+            deck_n, successes, len(discard), need_more
+        )
+        if int(round(probability * 100)) < 15:
+            continue
+        drawn_ranks = _pick_flush_ranks(rank_counts, need_more)
+        drawn = [
+            PlayCard(
+                index=0,
+                rank=rank,
+                suit=representative_suit,
+            )
+            for rank in drawn_ranks
+        ]
+        synthetic = [
+            cards[position] for position in sorted(keep_positions)
+        ] + drawn
+        outs_text = (
+            f"{cn_label}{'+万能' if wild_count else ''}×{successes}张"
+        )
+        add_candidate(
+            discard,
+            f"Flush({label})",
+            outs_text,
+            probability,
+            estimate(synthetic),
+        )
+
+    # 2) 追顺子（支持 Shortcut / Four Fingers / 两头顺合并 outs）。
+    rank_positions: dict[str, list[int]] = {}
+    for position in eligible_positions:
+        rank = cards[position].rank
+        if rank in RANK_STRENGTH:
+            rank_positions.setdefault(rank, []).append(position)
+    hand_ranks = set(rank_positions)
+    straight_min = 4 if four_fingers else 5
+    skeleton_outs: dict[frozenset[str], set[str]] = {}
+    for template in _straight_templates(straight_min, shortcut):
+        missing = template - hand_ranks
+        if len(missing) != 1:
+            continue
+        present = frozenset(template - missing)
+        skeleton_outs.setdefault(present, set()).update(missing)
+    representative_suit = _representative_suit(
+        suit_counts, wild_count
+    )
+    for present_ranks, missing_ranks in skeleton_outs.items():
+        keep_positions: set[int] = set()
+        valid_skeleton = True
+        for rank in present_ranks:
+            positions = rank_positions.get(rank, [])
+            if not positions:
+                valid_skeleton = False
+                break
+            best_position = max(
+                positions,
+                key=lambda position: _keep_value_key(
+                    cards[position], position
+                ),
+            )
+            keep_positions.add(best_position)
+        if not valid_skeleton:
+            continue
+        discard = _choose_discard(
+            cards, keep_positions, forced_positions
+        )
+        if not discard:
+            continue
+        outs_count = sum(
+            rank_counts.get(rank, 0) for rank in missing_ranks
+        )
+        probability = _hypergeom_at_least(
+            deck_n, outs_count, len(discard), 1
+        )
+        if int(round(probability * 100)) < 15:
+            continue
+        representative_rank = max(
+            missing_ranks,
+            key=lambda rank: (
+                rank_counts.get(rank, 0),
+                RANK_STRENGTH[rank],
+            ),
+        )
+        drawn_card = PlayCard(
+            index=0,
+            rank=representative_rank,
+            suit=representative_suit,
+        )
+        synthetic = [
+            cards[position] for position in sorted(keep_positions)
+        ] + [drawn_card]
+        missing_text = "/".join(
+            _display_rank(rank)
+            for rank in sorted(
+                missing_ranks, key=lambda rank: RANK_STRENGTH[rank]
+            )
+        )
+        add_candidate(
+            discard,
+            "Straight",
+            f"{missing_text}×{outs_count}张",
+            probability,
+            estimate(synthetic),
+        )
+
+    # 3) 追葫芦 / 四条。
+    pair_ranks = [
+        rank
+        for rank, positions in rank_positions.items()
+        if len(positions) >= 2
+    ]
+    trip_ranks = [
+        rank
+        for rank, positions in rank_positions.items()
+        if len(positions) >= 3
+    ]
+    already_full_house = (
+        len(trip_ranks) >= 1 and len(pair_ranks) >= 2
+    )
+    if len(pair_ranks) >= 2 and not already_full_house:
+        chosen_pairs = sorted(
+            pair_ranks,
+            key=lambda rank: -RANK_STRENGTH[rank],
+        )[:2]
+        keep_positions = set()
+        for rank in chosen_pairs:
+            positions = sorted(
+                rank_positions[rank],
+                key=lambda position: _keep_value_key(
+                    cards[position], position
+                ),
+                reverse=True,
+            )
+            keep_positions.update(positions[:2])
+        discard = _choose_discard(
+            cards, keep_positions, forced_positions
+        )
+        if discard:
+            outs_count = sum(
+                rank_counts.get(rank, 0) for rank in chosen_pairs
+            )
+            probability = _hypergeom_at_least(
+                deck_n, outs_count, len(discard), 1
+            )
+            if int(round(probability * 100)) >= 15:
+                representative_rank = max(
+                    chosen_pairs,
+                    key=lambda rank: (
+                        rank_counts.get(rank, 0),
+                        RANK_STRENGTH[rank],
+                    ),
+                )
+                drawn_card = PlayCard(
+                    index=0,
+                    rank=representative_rank,
+                    suit=representative_suit,
+                )
+                synthetic = [
+                    cards[position]
+                    for position in sorted(keep_positions)
+                ] + [drawn_card]
+                pairs_text = "/".join(
+                    _display_rank(rank)
+                    for rank in sorted(
+                        chosen_pairs,
+                        key=lambda rank: RANK_STRENGTH[rank],
+                    )
+                )
+                add_candidate(
+                    discard,
+                    "Full House",
+                    f"{pairs_text}×{outs_count}张",
+                    probability,
+                    estimate(synthetic),
+                )
+    elif trip_ranks and not pair_ranks[1:] and not already_full_house:
+        trip_rank = max(
+            trip_ranks, key=lambda rank: RANK_STRENGTH[rank]
+        )
+        trip_positions = sorted(
+            rank_positions[trip_rank],
+            key=lambda position: _keep_value_key(
+                cards[position], position
+            ),
+            reverse=True,
+        )
+        if len(trip_positions) == 3:
+            keep_positions = set(trip_positions)
+            discard = _choose_discard(
+                cards, keep_positions, forced_positions
+            )
+            if discard:
+                # 追第 4 张成四条
+                four_outs = rank_counts.get(trip_rank, 0)
+                four_probability = _hypergeom_at_least(
+                    deck_n, four_outs, len(discard), 1
+                )
+                drawn_four = PlayCard(
+                    index=0,
+                    rank=trip_rank,
+                    suit=representative_suit,
+                )
+                synthetic_four = [
+                    cards[position]
+                    for position in sorted(keep_positions)
+                ] + [drawn_four]
+                add_candidate(
+                    discard,
+                    "Four of a Kind",
+                    f"{_display_rank(trip_rank)}×{four_outs}张",
+                    four_probability,
+                    estimate(synthetic_four),
+                )
+                # 追任意对子成葫芦
+                pair_probability = _hypergeom_any_pair(
+                    deck_n,
+                    rank_counts,
+                    trip_rank,
+                    len(discard),
+                )
+                pair_ready = [
+                    rank
+                    for rank, count in rank_counts.items()
+                    if rank != trip_rank and count >= 2
+                ]
+                if int(round(pair_probability * 100)) >= 15 and pair_ready:
+                    representative_pair = max(
+                        pair_ready,
+                        key=lambda rank: (
+                            rank_counts.get(rank, 0),
+                            RANK_STRENGTH[rank],
+                        ),
+                    )
+                    synthetic_house = [
+                        cards[position]
+                        for position in sorted(keep_positions)
+                    ] + [
+                        PlayCard(
+                            index=0,
+                            rank=representative_pair,
+                            suit=representative_suit,
+                        ),
+                        PlayCard(
+                            index=0,
+                            rank=representative_pair,
+                            suit=representative_suit,
+                        ),
+                    ]
+                    pair_cards = sum(
+                        rank_counts.get(rank, 0)
+                        for rank in pair_ready
+                    )
+                    add_candidate(
+                        discard,
+                        "Full House",
+                        f"任意对子×{pair_cards}张",
+                        pair_probability,
+                        estimate(synthetic_house),
+                    )
+
+    def hint_rank(hint: DrawHint) -> tuple[int, int, int, int]:
+        can_clear = int(
+            need is not None and hint.est_if_hit >= need
+        )
+        return (
+            can_clear,
+            hint.est_if_hit * hint.hit_pct,
+            hint.hit_pct,
+            hint.est_if_hit,
+        )
+
+    ranked = sorted(candidates, key=hint_rank, reverse=True)
+    result: list[DrawHint] = []
+    for hint in ranked:
+        if any(
+            existing.target == hint.target
+            or existing.discard == hint.discard
+            for existing in result
+        ):
+            continue
+        result.append(hint)
+        if len(result) >= limit:
+            break
+    return result
 
 
 def build_deck_summary(cards: Sequence[Any]) -> dict[str, Any] | None:
@@ -1579,6 +2833,7 @@ def build_deck_summary(cards: Sequence[Any]) -> dict[str, Any] | None:
 
 __all__ = [
     "BestPlay",
+    "DrawHint",
     "FACE_RANKS",
     "HAND_LEVEL_TABLE",
     "HandEvaluation",
@@ -1589,6 +2844,7 @@ __all__ = [
     "best_plays",
     "build_deck_summary",
     "classify_hand",
+    "compute_draw_hints",
     "evaluate_hand",
     "is_psychic_boss",
     "normalize_edition",
@@ -1597,4 +2853,5 @@ __all__ = [
     "normalize_seal",
     "normalize_suit",
     "parse_card",
+    "unmodeled_scoring_jokers",
 ]
