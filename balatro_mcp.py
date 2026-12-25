@@ -1076,6 +1076,7 @@ def create_server(
                 if view.state == "SHOP":
                     method, params = "next_round", None
                 elif view.state == "ROUND_EVAL":
+                    # Mod 的 cash_out 端点会在通关弹窗（won=True）时先关闭弹窗并等待结算就绪。
                     method, params = "cash_out", None
                 elif view.state == "SMODS_BOOSTER_OPENED":
                     method, params = "pack", {"skip": True}

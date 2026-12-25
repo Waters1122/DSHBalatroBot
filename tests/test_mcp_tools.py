@@ -717,6 +717,59 @@ def test_round_eval_cash_out_polls_until_shop_settles() -> None:
     asyncio.run(scenario())
 
 
+def test_round_eval_won_cash_out_enters_endless_shop() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = "ROUND_EVAL"
+        backend.inner.won = True
+        backend.inner.ante_num = 8
+        server = create_server(backend)
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "next_round", "thought": "通关后进入无尽商店继续冲分"},
+            )
+            assert state["state"] == "SHOP"
+            assert state["won"] is True
+            assert len(state["shop"]) > 0
+            assert backend.writes() == [("cash_out", None)]
+
+    asyncio.run(scenario())
+
+
+def test_round_eval_won_cash_out_polls_until_shop_settles() -> None:
+    async def scenario() -> None:
+        backend = UnstableCashOutBackend()
+        backend.inner.phase = "ROUND_EVAL"
+        backend.inner.won = True
+        backend.inner.ante_num = 8
+        server = create_server(
+            backend,
+            cash_out_settle_timeout=0.3,
+            cash_out_settle_poll_interval=0.01,
+        )
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "next_round", "thought": "通关后进入无尽商店继续冲分"},
+            )
+            assert state["state"] == "SHOP"
+            assert state["won"] is True
+            assert state["money"] == 41
+            assert len(state["shop"]) == 6
+            assert [method for method, _ in backend.calls] == [
+                "gamestate",
+                "cash_out",
+                "gamestate",
+                "gamestate",
+            ]
+            assert backend.writes() == [("cash_out", None)]
+
+    asyncio.run(scenario())
+
+
 def test_reorder_jokers_valid_and_zero_joker_guard() -> None:
     async def scenario() -> None:
         backend = RecordingBackend()
