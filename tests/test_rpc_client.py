@@ -459,3 +459,38 @@ def test_create_rpc_selects_backend_by_mock_mode(
         mock=False, transport=httpx.MockTransport(handler)
     )
     assert isinstance(forced_real, BalatroRPC)
+
+
+def test_rpc_client_disables_environment_proxy_trust(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:7897")
+
+    observed: list[dict[str, Any]] = []
+    real_async_client = httpx.AsyncClient
+
+    class RecordingAsyncClient(real_async_client):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            observed.append(
+                {
+                    "kwarg": kwargs.get("trust_env"),
+                    "instance": self._trust_env,
+                }
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", RecordingAsyncClient)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _success(request, {"status": "ok"})
+
+    async def scenario() -> None:
+        rpc = _make_rpc(handler, timeout=1.0)
+        assert await rpc.health() == {"status": "ok"}
+
+    asyncio.run(scenario())
+    assert observed, "BalatroRPC 未创建 httpx.AsyncClient"
+    assert all(item["kwarg"] is False for item in observed)
+    assert all(item["instance"] is False for item in observed)

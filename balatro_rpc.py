@@ -280,7 +280,9 @@ class BalatroRPC:
 
             try:
                 async with httpx.AsyncClient(
-                    timeout=self.timeout, transport=self._transport
+                    timeout=self.timeout,
+                    transport=self._transport,
+                    trust_env=False,
                 ) as client:
                     response = await client.post(
                         self.endpoint,

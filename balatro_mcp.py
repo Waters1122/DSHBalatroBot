@@ -586,6 +586,84 @@ def _validate_order(
     return normalized
 
 
+_EDITIONLESS_JOKER_CONSUMABLES: dict[str, str] = {
+    "c_ectoplasm": "Ectoplasm",
+    "c_hex": "Hex",
+    "c_wheel_of_fortune": "The Wheel of Fortune",
+}
+
+
+def _validate_consumable_use_preconditions(
+    card_key: str | None,
+    view: StateView,
+    *,
+    in_pack: bool,
+) -> None:
+    """按原版 can_use_consumeable/check_use 条件拦截会崩溃的消耗牌使用。"""
+
+    if not isinstance(card_key, str) or not card_key.strip():
+        return
+    key = card_key.strip().lower()
+    card_label = _EDITIONLESS_JOKER_CONSUMABLES.get(key)
+    if card_label is not None:
+        if any(joker.edition is None for joker in view.jokers):
+            return
+        reason = (
+            "当前所有小丑牌都已有版本（FOIL/HOLO/POLYCHROME/NEGATIVE），没有无版本小丑"
+            if view.jokers
+            else "当前没有小丑牌，也没有无版本小丑"
+        )
+        hint = (
+            "没有无版本小丑时使用会找不到合法目标；请改选包内其他牌或跳过（skip）。"
+            if in_pack
+            else "没有无版本小丑时使用会找不到合法目标；请先获得至少一张无版本小丑，或改用其他消耗牌。"
+        )
+        raise ActionError(
+            "NOT_ALLOWED",
+            f"{reason}，不能使用 {card_label}（{key}）",
+            hint=hint,
+        )
+
+    if key != "c_ankh":
+        return
+
+    joker_count = len(view.jokers)
+    limit = view.joker_limit
+    if joker_count == 0:
+        hint = (
+            "Ankh 需要至少 1 张小丑且槽位上限大于 1；请改选包内其他牌或跳过（skip）。"
+            if in_pack
+            else "请先获得至少 1 张小丑，或改用其他消耗牌。"
+        )
+        raise ActionError(
+            "NOT_ALLOWED",
+            "当前没有小丑牌，不能使用 Ankh（原版需要至少 1 张小丑，且小丑槽位上限大于 1）",
+            hint=hint,
+        )
+    if limit is not None and limit <= 1:
+        hint = (
+            "小丑槽位上限必须大于 1；请改选包内其他牌或跳过（skip）。"
+            if in_pack
+            else "小丑槽位上限必须大于 1；请改用其他消耗牌。"
+        )
+        raise ActionError(
+            "NOT_ALLOWED",
+            f"小丑牌槽位上限为 {limit}，不能使用 Ankh",
+            hint=hint,
+        )
+    if limit is not None and joker_count >= limit:
+        hint = (
+            "小丑牌槽位已满，原版 Ankh 需要至少 1 个空槽位；请改选包内其他牌或跳过（skip）。"
+            if in_pack
+            else "请先腾出至少 1 个小丑槽位，或改用其他消耗牌。"
+        )
+        raise ActionError(
+            "NOT_ALLOWED",
+            f"小丑牌槽位已满（{joker_count}/{limit}），不能使用 Ankh（原版满槽时即使存在非永恒小丑也不会放行，需要至少 1 个空槽位）",
+            hint=hint,
+        )
+
+
 def create_server(
     backend: RPCBackend | None = None,
     *,
@@ -944,6 +1022,10 @@ def create_server(
                         total=len(view.pack),
                         label="卡包选项",
                     )
+                    pack_card = view.pack[index]
+                    _validate_consumable_use_preconditions(
+                        pack_card.key, view, in_pack=True
+                    )
                     params = {"card": index}
                     if card_indices is not None:
                         targets = _validate_hand_selection(
@@ -961,6 +1043,10 @@ def create_server(
                         target_index,
                         total=len(view.consumables),
                         label="消耗牌",
+                    )
+                    consumable = view.consumables[index]
+                    _validate_consumable_use_preconditions(
+                        consumable.key, view, in_pack=False
                     )
                     params = {"consumable": index}
                     if card_indices is not None:

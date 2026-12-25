@@ -144,6 +144,34 @@ _CONSUMABLE_SPECS: dict[str, tuple[str, str, str, int, int]] = {
         1,
         4,
     ),
+    "c_ectoplasm": (
+        "Ectoplasm",
+        "SPECTRAL",
+        "Add a Negative Edition to a random Joker, -1 hand size",
+        1,
+        4,
+    ),
+    "c_hex": (
+        "Hex",
+        "SPECTRAL",
+        "Add Polychrome to a random Joker, destroy other Jokers",
+        1,
+        4,
+    ),
+    "c_wheel_of_fortune": (
+        "The Wheel of Fortune",
+        "TAROT",
+        "1 in 4 chance to add Foil, Holo, or Polychrome to a random Joker",
+        1,
+        3,
+    ),
+    "c_ankh": (
+        "Ankh",
+        "SPECTRAL",
+        "Create a copy of a random Joker, destroy other Jokers",
+        1,
+        4,
+    ),
 }
 
 _JOKER_SPECS: dict[str, tuple[str, str, int, int]] = {
@@ -739,6 +767,40 @@ class MockRPC:
             for index in targets:
                 self.hand[index]["modifier"]["seal"] = "BLUE"
             return
+        if key in {"c_ectoplasm", "c_hex", "c_wheel_of_fortune"}:
+            target = next(
+                (
+                    joker
+                    for joker in self.jokers
+                    if not joker["modifier"].get("edition")
+                ),
+                None,
+            )
+            if target is None:
+                self._fail(
+                    method,
+                    "NOT_ALLOWED",
+                    f"{key} 需要至少一张无版本小丑",
+                )
+            if key == "c_ectoplasm":
+                target["modifier"]["edition"] = "NEGATIVE"
+                self.joker_limit += 1
+            elif key == "c_hex":
+                target["modifier"]["edition"] = "POLYCHROME"
+            else:
+                target["modifier"]["edition"] = "HOLO"
+            return
+        if key == "c_ankh":
+            if not self.jokers:
+                self._fail(method, "NOT_ALLOWED", "Ankh 需要至少一张小丑")
+            if self.joker_limit <= 1 or len(self.jokers) >= self.joker_limit:
+                self._fail(method, "NOT_ALLOWED", "Ankh 需要至少一个空的小丑槽位")
+            chosen = copy.deepcopy(self.jokers[0])
+            chosen["id"] = self._next_id
+            self._next_id += 1
+            chosen["cost"]["buy"] = 0
+            self.jokers.append(chosen)
+            return
         self._fail(method, "BAD_REQUEST", f"MockRPC 未实现消耗牌 {key} 的效果")
 
     def _open_pack(self, pack: dict[str, Any]) -> None:
@@ -1130,6 +1192,17 @@ class MockRPC:
             self.jokers.append(chosen)
             if is_negative:
                 self.joker_limit += 1
+            self._pack_choices_left -= 1
+            if self._pack_choices_left <= 0 or not self.pack_cards:
+                self._close_pack()
+            return self._snapshot()
+        if not key.startswith("c_"):
+            params_targets = params.get("targets")
+            if params_targets not in (None, []):
+                self._fail(method, "BAD_REQUEST", f"{key} 不需要目标手牌")
+            del self.pack_cards[index]
+            chosen["cost"]["buy"] = 0
+            self.hand.append(chosen)
             self._pack_choices_left -= 1
             if self._pack_choices_left <= 0 or not self.pack_cards:
                 self._close_pack()
