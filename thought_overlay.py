@@ -554,6 +554,7 @@ class ThoughtOverlay(QWidget):
 
     tts_playback_started = Signal(object, str, object)
     tts_playback_done = Signal(object, str)
+    closed = Signal()
 
     POLL_MS = 250
     WIDTH = 420
@@ -2555,6 +2556,7 @@ class ThoughtOverlay(QWidget):
                 close_tts()
             except Exception as exc:  # noqa: BLE001
                 print(f"[thought_overlay] 关闭语音失败：{exc}", file=sys.stderr, flush=True)
+        self.closed.emit()
 
     def close(self) -> bool:  # type: ignore[override]
         if self._closed:
@@ -2999,8 +3001,11 @@ def main(argv: list[str] | None = None) -> int:
         overlay = ThoughtOverlay(
             app, thought_log_path(args.log), mascot=args.mascot
         )
+        overlay.closed.connect(app.quit)
         overlay.show()
         overlay.start()
+        if overlay._closed:
+            return 0
         return int(app.exec())
     except Exception as exc:  # noqa: BLE001
         print(f"[thought_overlay] 启动失败: {exc}", file=sys.stderr)

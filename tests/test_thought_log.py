@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, QTimer, Qt
+from PySide6.QtGui import QCloseEvent
 
 import balatro_mcp
 import thought_log
@@ -742,6 +743,149 @@ def test_thought_overlay_qt_smoke(
     finally:
         if not overlay._closed:
             overlay.close()
+
+
+def test_thought_overlay_closed_signal_emits_exactly_once_for_all_close_paths(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+
+    def make_overlay() -> Any:
+        overlay = thought_overlay.ThoughtOverlay(
+            qt_app, path, tts=_TokenFakeTTS(enabled=False)
+        )
+        overlay.show()
+        qt_app.processEvents()
+        return overlay
+
+    # 1) 直接调用 close()
+    events: list[str] = []
+    overlay = make_overlay()
+    try:
+        overlay.closed.connect(lambda: events.append("closed"))
+        overlay.close()
+        overlay.close()
+        overlay._shutdown()
+        assert events == ["closed"]
+        assert overlay._closed is True
+    finally:
+        if not overlay._closed:
+            overlay.close()
+        else:
+            overlay.hide()
+
+    # 2) 点击控制条 × 按钮
+    button_events: list[str] = []
+    overlay = make_overlay()
+    try:
+        overlay.closed.connect(lambda: button_events.append("closed"))
+        _click_control(overlay, qt_app, "close")
+        assert button_events == ["closed"]
+        assert overlay._closed is True
+        overlay.close()
+        assert button_events == ["closed"]
+    finally:
+        if not overlay._closed:
+            overlay.close()
+        else:
+            overlay.hide()
+
+    # 3) 系统 closeEvent()
+    event_events: list[str] = []
+    overlay = make_overlay()
+    try:
+        overlay.closed.connect(lambda: event_events.append("closed"))
+        close_event = QCloseEvent()
+        overlay.closeEvent(close_event)
+        assert close_event.isAccepted() is True
+        assert event_events == ["closed"]
+        assert overlay._closed is True
+        overlay.close()
+        assert event_events == ["closed"]
+    finally:
+        if not overlay._closed:
+            overlay.close()
+        else:
+            overlay.hide()
+
+    # 4) 右键菜单「关闭悬浮窗」
+    menu_events: list[str] = []
+    overlay = make_overlay()
+    try:
+        overlay.closed.connect(lambda: menu_events.append("closed"))
+        menu = overlay._build_context_menu()
+        close_action = next(
+            action
+            for action in menu.actions()
+            if action.text() == "关闭悬浮窗"
+        )
+        close_action.trigger()
+        qt_app.processEvents()
+        assert menu_events == ["closed"]
+        assert overlay._closed is True
+        menu.deleteLater()
+    finally:
+        if not overlay._closed:
+            overlay.close()
+        else:
+            overlay.hide()
+
+    # 共享 QApplication 未被意外 quit，仍可正常处理事件。
+    qt_app.processEvents()
+    assert overlay.app is qt_app
+
+
+def test_thought_overlay_close_exits_qt_event_loop_and_releases_mutex(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    sentinel = object()
+    released: list[Any] = []
+    events: list[str] = []
+
+    class CapturingOverlay(thought_overlay.ThoughtOverlay):
+        instances: list[Any] = []
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            type(self).instances.append(self)
+            self.closed.connect(lambda: events.append("closed"))
+            self._watchdog_fired = False
+            self._watchdog_timer = QTimer(self)
+            self._watchdog_timer.setSingleShot(True)
+            self._watchdog_timer.timeout.connect(self._on_watchdog)
+            self._watchdog_timer.start(1500)
+            QTimer.singleShot(0, self.close)
+
+        def _on_watchdog(self) -> None:
+            self._watchdog_fired = True
+            self.app.quit()
+
+    monkeypatch.setattr(
+        thought_overlay, "acquire_overlay_mutex", lambda: sentinel
+    )
+    monkeypatch.setattr(
+        thought_overlay,
+        "release_overlay_mutex",
+        lambda handle: released.append(handle),
+    )
+    monkeypatch.setattr(thought_overlay, "ThoughtOverlay", CapturingOverlay)
+
+    started = time.monotonic()
+    result = thought_overlay.main(
+        ["--log", str(tmp_path / "live_thoughts.jsonl")]
+    )
+    elapsed = time.monotonic() - started
+
+    assert result == 0
+    assert elapsed < 1.0, f"关闭悬浮窗后 app.exec() 未及时退出: {elapsed:.3f}s"
+    assert released == [sentinel]
+    assert events == ["closed"]
+    assert CapturingOverlay.instances
+    overlay = CapturingOverlay.instances[-1]
+    overlay._watchdog_timer.stop()
+    assert overlay._watchdog_fired is False
+    assert overlay._closed is True
+    assert overlay.windowFlags() & Qt.WindowType.Tool
 
 
 def test_thought_overlay_qt_expands_within_current_screen_and_preserves_bottom(
