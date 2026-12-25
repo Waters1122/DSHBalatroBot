@@ -140,6 +140,41 @@ class UnstableCashOutBackend(RecordingBackend):
         return await super().call(method, params)
 
 
+class VerdantLeafSellBackend(RecordingBackend):
+    """模拟 Verdant Leaf：sell 当帧仍带 debuff，后续 gamestate 才解削弱。"""
+
+    def __init__(self, *, stale_reads: int = 1) -> None:
+        super().__init__()
+        self.inner.phase = "SELECTING_HAND"
+        self.inner.blinds["small"]["status"] = "DEFEATED"
+        self.inner.blinds["big"]["status"] = "DEFEATED"
+        self.inner.blinds["boss"].update(
+            status="CURRENT",
+            name="The Verdant Leaf",
+            effect="All cards are debuffed until 1 Joker sold",
+            score=600,
+        )
+        for card in self.inner.hand:
+            card["state"]["debuff"] = True
+        self.stale_reads = stale_reads
+        self._after_sell = False
+        self._polls_after_sell = 0
+
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None
+    ) -> Any:
+        if method == "gamestate" and self._after_sell:
+            self._polls_after_sell += 1
+            still_debuffed = self._polls_after_sell <= self.stale_reads
+            for card in self.inner.hand:
+                card["state"]["debuff"] = still_debuffed
+        result = await super().call(method, params)
+        if method == "sell":
+            self._after_sell = True
+            self._polls_after_sell = 0
+        return result
+
+
 class ViewedBackErrorBackend(RecordingBackend):
     """模拟未打补丁的 BalatroBot start.lua 在 GAME_OVER→menu 后仍报 nil。"""
 
@@ -2278,5 +2313,170 @@ def test_play_cards_tool_description_mentions_move_first() -> None:
             properties = play.input_schema.get("properties", {})
             assert "move_first" in properties
             assert properties["move_first"]["default"] is None
+
+    asyncio.run(scenario())
+
+
+def test_shop_buy_joker_full_slots_respects_negative_edition_and_sell_limit() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        inner = backend.inner
+        while len(inner.jokers) < 5:
+            inner.jokers.append(inner._new_joker("j_joker"))
+        inner.phase = "SHOP"
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            initial_money = inner.money
+            initial_shop_keys = [card["key"] for card in inner._shop_cards]
+
+            # 满槽购买普通小丑仍被 MockRPC 拒绝，且不产生任何状态变更。
+            error = await _error_payload(
+                client,
+                "shop_action",
+                {"action": "buy", "target_index": 0},
+            )
+            assert error["code"] == "NOT_ALLOWED"
+            assert "小丑牌槽位已满" in error["message"]
+            assert len(inner.jokers) == 5
+            assert inner.joker_limit == 5
+            assert inner.money == initial_money
+            assert [card["key"] for card in inner._shop_cards] == initial_shop_keys
+
+            # 满槽购买负片小丑成功，并增加 1 个小丑槽位上限。
+            negative = inner._new_joker(
+                "j_abstract", in_shop=True, edition="NEGATIVE"
+            )
+            inner._shop_cards[0] = negative
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "buy", "target_index": 0},
+            )
+            assert len(state["jokers"]) == 6
+            assert state["joker_limit"] == 6
+            assert state["jokers"][-1]["key"] == "j_abstract"
+            assert state["jokers"][-1]["edition"] == "NEGATIVE"
+            assert state["money"] == initial_money - 5
+            assert backend.calls[-1] == ("buy", {"card": 0})
+
+            # 卖出负片小丑后槽位上限同步回落。
+            sell_price = negative["cost"]["sell"]
+            money_before_sell = state["money"]
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "sell", "target_index": 5},
+            )
+            assert len(state["jokers"]) == 5
+            assert state["joker_limit"] == 5
+            assert state["money"] == money_before_sell + sell_price
+            assert backend.calls[-1] == ("sell", {"joker": 5})
+
+    asyncio.run(scenario())
+
+
+def test_pack_select_joker_full_slots_respects_negative_edition() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        inner = backend.inner
+        while len(inner.jokers) < 5:
+            inner.jokers.append(inner._new_joker("j_joker"))
+        inner.phase = "SMODS_BOOSTER_OPENED"
+        inner.pack_cards = [inner._new_joker("j_joker")]
+        inner._pack_choices_left = 1
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            # 满槽选择普通小丑被拒绝，卡包内容不丢失。
+            error = await _error_payload(
+                client,
+                "shop_action",
+                {"action": "use", "target_index": 0},
+            )
+            assert error["code"] == "NOT_ALLOWED"
+            assert "小丑牌槽位已满" in error["message"]
+            assert len(inner.jokers) == 5
+            assert inner.joker_limit == 5
+            assert len(inner.pack_cards) == 1
+
+            # 满槽选择负片小丑成功，并增加 1 个小丑槽位上限。
+            inner.pack_cards = [
+                inner._new_joker("j_scholar", edition="NEGATIVE")
+            ]
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "use", "target_index": 0},
+            )
+            assert state["state"] == "SHOP"
+            assert len(state["jokers"]) == 6
+            assert state["joker_limit"] == 6
+            assert state["jokers"][-1]["key"] == "j_scholar"
+            assert state["jokers"][-1]["edition"] == "NEGATIVE"
+            assert state["pack"] == []
+            assert backend.calls[-1] == ("pack", {"card": 0})
+
+    asyncio.run(scenario())
+
+
+def test_verdant_leaf_sell_polls_until_debuff_clears() -> None:
+    async def scenario() -> None:
+        backend = VerdantLeafSellBackend(stale_reads=1)
+        server = create_server(
+            backend,
+            sell_settle_timeout=0.3,
+            sell_settle_poll_interval=0.01,
+        )
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "sell", "target_index": 0},
+            )
+            assert state["state"] == "SELECTING_HAND"
+            assert len(state["jokers"]) == 1
+            assert len(state["hand"]) == 8
+            assert not any(card.get("debuff") for card in state["hand"])
+            assert not any(
+                "当前所有牌被削弱" in alert
+                for alert in (state.get("alerts") or [])
+            )
+            assert [method for method, _ in backend.calls] == [
+                "gamestate",
+                "sell",
+                "gamestate",
+                "gamestate",
+            ]
+            assert backend.writes() == [("sell", {"joker": 0})]
+
+    asyncio.run(scenario())
+
+
+def test_verdant_leaf_sell_settle_timeout_returns_latest_without_error() -> None:
+    async def scenario() -> None:
+        backend = VerdantLeafSellBackend(stale_reads=99)
+        server = create_server(
+            backend,
+            sell_settle_timeout=0.05,
+            sell_settle_poll_interval=0.01,
+        )
+        async with Client(server) as client:
+            started = time.monotonic()
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "sell", "target_index": 0},
+            )
+            elapsed = time.monotonic() - started
+            assert elapsed < 0.5
+            assert state["state"] == "SELECTING_HAND"
+            assert len(state["jokers"]) == 1
+            # 超时优雅返回最新状态，不报错也不伪造解除。
+            assert any(card.get("debuff") for card in state["hand"])
+            methods = [method for method, _ in backend.calls]
+            assert methods[:2] == ["gamestate", "sell"]
+            assert methods.count("gamestate") >= 3
+            assert backend.writes() == [("sell", {"joker": 0})]
 
     asyncio.run(scenario())

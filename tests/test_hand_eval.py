@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Any
 
 import pytest
@@ -16,6 +17,7 @@ from hand_eval import (
     build_deck_summary,
     classify_hand,
     compute_draw_hints,
+    compute_power_hint,
     evaluate_hand,
     parse_card,
     unmodeled_scoring_jokers,
@@ -314,6 +316,90 @@ def test_best_plays_prefers_non_glass_clear_then_glass_estimate_with_note() -> N
     assert straight_flush.est > plays[0].est
     assert straight_flush.note is not None and "玻璃" in straight_flush.note
     assert plays.index(plays[0]) < plays.index(straight_flush)
+
+
+def test_best_plays_keeps_no_glass_full_house_safety_candidate() -> None:
+    hand = [
+        C("A", "C", enhancement="GLASS"),
+        C("A", "D"),
+        C("K", "H"),
+        C("K", "C"),
+        C("K", "D"),
+        C("T", "C"),
+        C("T", "D"),
+        C("3", "H"),
+        C("2", "D"),
+    ]
+    jokers = [
+        J("j_gluttenous_joker", "打出的 梅花花色牌 在计分时给予+3倍率"),
+        J("j_smiley", "打出的人头牌 在计分时 给予+5倍率"),
+        J("j_juggler", "手牌上限+1"),
+        J("j_blueprint", "复制 右侧小丑牌的能力"),
+        J("j_trio", "如果打出的牌中 包含三条 X3倍率"),
+    ]
+    plays = best_plays(
+        hand,
+        jokers=jokers,
+        need=20000,
+        hand_levels={"Full House": 3},
+        deck="PLASMA",
+    )
+    assert len(plays) <= 4
+    full_houses = [play for play in plays if play.hand == "Full House"]
+    assert len(full_houses) == 2
+    non_glass = next(
+        play
+        for play in full_houses
+        if play.indices == (2, 3, 4, 5, 6)
+    )
+    glass = next(
+        play
+        for play in full_houses
+        if play.indices == (0, 1, 2, 3, 4)
+    )
+    assert non_glass.est == 40000 and non_glass.clears is True
+    assert glass.est == 56169 and glass.clears is True
+    assert glass.note is not None and "玻璃" in glass.note
+    assert non_glass.note is None
+    assert evaluate_hand(
+        hand,
+        non_glass.indices,
+        jokers=jokers,
+        hand_levels={"Full House": 3},
+        deck="PLASMA",
+    ).glass_used == 0
+    assert evaluate_hand(
+        hand,
+        glass.indices,
+        jokers=jokers,
+        hand_levels={"Full House": 3},
+        deck="PLASMA",
+    ).glass_used == 1
+    assert plays.index(non_glass) < plays.index(glass)
+
+    # 无玻璃版低于含玻璃最优候选 50% 且不能过关时不额外保留。
+    plain_hand = [
+        C("A", "S", enhancement="GLASS"),
+        C("A", "H"),
+        C("K", "S"),
+        C("K", "H"),
+        C("K", "C"),
+        C("T", "S"),
+        C("T", "H"),
+    ]
+    low_need_plays = best_plays(plain_hand, need=1000)
+    assert any(
+        play.hand == "Full House"
+        and evaluate_hand(plain_hand, play.indices).glass_used == 1
+        for play in low_need_plays
+    )
+    assert all(
+        not (
+            play.hand == "Full House"
+            and evaluate_hand(plain_hand, play.indices).glass_used == 0
+        )
+        for play in low_need_plays
+    )
 
 
 def test_best_plays_respects_the_psychic_five_card_rule() -> None:
@@ -641,6 +727,34 @@ def test_face_down_jokers_do_not_affect_estimation() -> None:
             "j_drivers_license",
             (0.0, 0.0, 3.0),
         ),
+        ("+60筹码 每次出牌后 -5筹码", "j_ice_cream", (60.0, 0.0, None)),
+        (
+            "+100 Chips, -5 Chips for every hand played",
+            "j_ice_cream",
+            (100.0, 0.0, None),
+        ),
+        ("+20倍率 每回合结束时 -4倍率", "j_popcorn", (0.0, 20.0, None)),
+        (
+            "+20 Mult, -4 Mult per round played",
+            "j_popcorn",
+            (0.0, 20.0, None),
+        ),
+        (
+            "X2倍率 每弃掉1张牌失去X0.01倍率",
+            "j_ramen",
+            (0.0, 0.0, 2.0),
+        ),
+        (
+            "X2 Mult, loses X0.01 Mult per card discarded",
+            "j_ramen",
+            (0.0, 0.0, 2.0),
+        ),
+        (
+            "如果打出的牌中包含同花 +80筹码",
+            "j_crafty",
+            (0.0, 0.0, None),
+        ),
+        ("每拥有$5 +2倍率", "j_bootstraps", (0.0, 0.0, None)),
     ],
 )
 def test_parse_effect_bonus_supports_chinese_english_and_guard(
@@ -686,6 +800,72 @@ def test_chinese_bull_erosion_and_drivers_license_evaluation() -> None:
             jokers=[J("j_drivers_license", effect)],
         )
         assert license_eval.est == 14
+
+
+def test_decay_jokers_model_and_plasma_estimation() -> None:
+    hand = [C("9", "S")]
+    ice = J(
+        "j_ice_cream",
+        "+60筹码 每次出牌后 -5筹码",
+        name="Ice Cream",
+    )
+    popcorn = J(
+        "j_popcorn",
+        "+20倍率 每回合结束时 -4倍率",
+        name="Popcorn",
+    )
+    bootstrap = J(
+        "j_bootstraps",
+        "每拥有$5 +2倍率 （当前为+14倍率）",
+        name="Bootstraps",
+    )
+    combined = evaluate_hand(
+        hand,
+        [0],
+        jokers=[ice, popcorn, bootstrap],
+        deck="PLASMA",
+        need=3000,
+    )
+    # 单张 9 高牌：14 筹码 × 1 倍率；Ice Cream +60 筹码，
+    # Popcorn +20 倍率，Bootstraps 当前 +14 倍率；等离子 (74+35)//2=54。
+    assert combined.est == 54 * 54 == 2916
+    assert combined.calc == "74C×35M→等离子"
+    assert combined.clears is False
+    assert unmodeled_scoring_jokers([ice, popcorn, bootstrap]) == []
+
+    ice_en = J(
+        "j_ice_cream",
+        "+100 Chips, -5 Chips for every hand played",
+        name="Ice Cream",
+    )
+    popcorn_en = J(
+        "j_popcorn",
+        "+20 Mult, -4 Mult per round played",
+        name="Popcorn",
+    )
+    ramen_zh = J(
+        "j_ramen",
+        "X2倍率 每弃掉1张牌失去X0.01倍率",
+        name="Ramen",
+    )
+    ramen_en = J(
+        "j_ramen",
+        "X2 Mult, loses X0.01 Mult per card discarded",
+        name="Ramen",
+    )
+    assert unmodeled_scoring_jokers(
+        [ice_en, popcorn_en, ramen_zh, ramen_en]
+    ) == []
+    assert (
+        evaluate_hand(hand, [0], jokers=[ice_en]).est
+        == 14 + 100
+    )
+    assert (
+        evaluate_hand(hand, [0], jokers=[popcorn_en]).est
+        == 14 * (1 + 20)
+    )
+    assert evaluate_hand(hand, [0], jokers=[ramen_zh]).est == 14 * 2
+    assert evaluate_hand(hand, [0], jokers=[ramen_en]).est == 14 * 2
 
 
 def test_joker_edition_scoring_and_skips_hidden_or_debuffed_jokers() -> None:
@@ -1197,7 +1377,7 @@ def test_reorder_hint_note_for_hanging_chad_and_photograph() -> None:
     two_pair = next(play for play in plays if play.hand == "Two Pair")
     assert two_pair.est == 212
     assert two_pair.note is not None
-    assert "把 [2] 放最左估分可达 ~336" in two_pair.note
+    assert "传 move_first=2 放最左估分可达 ~336" in two_pair.note
 
     photo_hand = [C("K", "S"), C("K", "H", enhancement="MULT")]
     photo_plays = best_plays(
@@ -1206,7 +1386,139 @@ def test_reorder_hint_note_for_hanging_chad_and_photograph() -> None:
     pair_play = next(play for play in photo_plays if play.hand == "Pair")
     assert pair_play.est == 240
     assert pair_play.note is not None
-    assert "把 [1] 放最左估分可达 ~360" in pair_play.note
+    assert "传 move_first=1 放最左估分可达 ~360" in pair_play.note
+
+
+def test_joker_reorder_note_blueprint_brainstorm_fairness_and_performance() -> None:
+    jokers = [
+        J("j_smiley", "打出的人头牌 在计分时 给予+5倍率"),
+        J(
+            "j_lusty_joker",
+            "打出的 红桃花色牌 在计分时给予+3倍率",
+            edition="HOLO",
+        ),
+        J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+        J("j_blueprint", "复制 右侧小丑牌的能力"),
+        J("j_trio", "如果打出的牌中 包含三条 X3倍率"),
+    ]
+    straight = [
+        C("J", "S"),
+        C("T", "C"),
+        C("9", "D"),
+        C("8", "C"),
+        C("7", "C"),
+    ]
+    evaluation = evaluate_hand(
+        straight,
+        [0, 1, 2, 3, 4],
+        jokers=jokers,
+        deck="PLASMA",
+    )
+    assert evaluation.hand == "Straight"
+    assert evaluation.est == 2601
+    assert evaluation.clears is False
+    assert evaluation.note is not None
+    assert (
+        "先 reorder_jokers(order=[0, 1, 3, 2, 4]) 估分可达 ~3600"
+        in evaluation.note
+    )
+    assert "可过关" not in evaluation.note
+
+    need_evaluation = evaluate_hand(
+        straight,
+        [0, 1, 2, 3, 4],
+        jokers=jokers,
+        deck="PLASMA",
+        need=3000,
+    )
+    assert need_evaluation.est == 2601 and need_evaluation.clears is False
+    assert need_evaluation.note is not None
+    assert "估分可达 ~3600，可过关" in need_evaluation.note
+
+    plays = best_plays(straight, jokers=jokers, deck="PLASMA")
+    straight_play = next(play for play in plays if play.hand == "Straight")
+    assert straight_play.est == 2601
+    assert straight_play.note is not None
+    assert "先 reorder_jokers(order=[0, 1, 3, 2, 4])" in straight_play.note
+    assert "~3600" in straight_play.note
+
+    # 44477 葫芦当前已在 The Trio 左侧最优，不应报多余的小丑换位提示。
+    full_house = [
+        C("4", "S"),
+        C("4", "H"),
+        C("4", "C"),
+        C("7", "D"),
+        C("7", "S"),
+    ]
+    full_house_evaluation = evaluate_hand(
+        full_house,
+        [0, 1, 2, 3, 4],
+        jokers=jokers,
+        deck="PLASMA",
+    )
+    assert full_house_evaluation.hand == "Full House"
+    assert full_house_evaluation.est == 11881
+    assert "reorder_jokers" not in (full_house_evaluation.note or "")
+    full_house_play = next(
+        play
+        for play in best_plays(
+            full_house,
+            jokers=jokers,
+            deck="PLASMA",
+        )
+        if play.hand == "Full House"
+    )
+    assert "reorder_jokers" not in (full_house_play.note or "")
+
+    # Brainstorm：把 The Trio 移到 [0]，让 Brainstorm 复制它。
+    brainstorm_jokers = [
+        J("j_smiley", "打出的人头牌 在计分时 给予+5倍率"),
+        J("j_brainstorm", "复制 最左侧小丑牌的能力"),
+        J("j_trio", "如果打出的牌中 包含三条 X3倍率"),
+    ]
+    brainstorm_evaluation = evaluate_hand(
+        full_house,
+        [0, 1, 2, 3, 4],
+        jokers=brainstorm_jokers,
+        deck="PLASMA",
+    )
+    assert brainstorm_evaluation.est == 1521
+    assert brainstorm_evaluation.note is not None
+    assert (
+        "先 reorder_jokers(order=[2, 0, 1]) 估分可达 ~2601"
+        in brainstorm_evaluation.note
+    )
+
+    # 公平模式：只要场上存在翻面小丑，就不尝试利用复制关系换位。
+    for hidden_jokers in (
+        jokers + [J("j_unknown", face_down=True)],
+        jokers[:-1] + [J("j_trio", face_down=True)],
+    ):
+        hidden_evaluation = evaluate_hand(
+            straight,
+            [0, 1, 2, 3, 4],
+            jokers=hidden_jokers,
+            deck="PLASMA",
+        )
+        assert hidden_evaluation.est == 2601
+        assert "reorder_jokers" not in (hidden_evaluation.note or "")
+        hidden_plays = best_plays(
+            straight,
+            jokers=hidden_jokers,
+            deck="PLASMA",
+        )
+        assert all(
+            "reorder_jokers" not in (play.note or "")
+            for play in hidden_plays
+        )
+
+    for _ in range(10):
+        best_plays(straight, jokers=jokers, deck="PLASMA")
+    start = time.perf_counter()
+    for _ in range(100):
+        best_plays(straight, jokers=jokers, deck="PLASMA")
+    average = (time.perf_counter() - start) / 100
+    assert average < 0.002, f"best_plays 单次耗时 {average * 1000:.3f}ms"
 
 
 def test_real_snapshot_ante1_plasma_flush() -> None:
@@ -2474,3 +2786,291 @@ def test_compute_draw_hints_highlighted_forced_discard_and_hidden_fairness() -> 
     assert compute_draw_hints(
         hand, deck, discards_left=0, current_best_est=0
     ) == []
+
+
+def test_compute_draw_hints_pair_to_trips_snapshot_fairness_and_performance() -> None:
+    jokers = [
+        J("j_smiley", "打出的人头牌 在计分时 给予+5倍率"),
+        J(
+            "j_lusty_joker",
+            "打出的 红桃花色牌 在计分时给予+3倍率",
+            edition="HOLO",
+        ),
+        J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+        J("j_blueprint", "复制 右侧小丑牌的能力"),
+        J("j_trio", "如果打出的牌中 包含三条 X3倍率"),
+    ]
+    hand = [
+        C("A", "H"),
+        C("K", "H"),
+        C("Q", "C"),
+        C("9", "H"),
+        C("8", "C", enhancement="GLASS"),
+        C("7", "S"),
+        C("7", "H"),
+        C("5", "D"),
+    ]
+    rank_counts = {
+        "A": 1,
+        "K": 3,
+        "Q": 1,
+        "J": 3,
+        "T": 1,
+        "9": 3,
+        "8": 2,
+        "7": 2,
+        "6": 2,
+        "5": 3,
+        "4": 6,
+        "3": 4,
+        "2": 4,
+    }
+    suit_counts = {"S": 10, "H": 6, "C": 10, "D": 9}
+    ranks = [
+        rank
+        for rank, count in rank_counts.items()
+        for _ in range(count)
+    ]
+    suits = [
+        suit
+        for suit, count in suit_counts.items()
+        for _ in range(count)
+    ]
+    deck = [C(rank, suit) for rank, suit in zip(ranks, suits)]
+    assert len(deck) == 35
+    assert rank_counts["7"] == 2
+
+    def draw_hints(**overrides: Any) -> list[DrawHint]:
+        options: dict[str, Any] = {
+            "hand_levels": {"Full House": 3},
+            "jokers": jokers,
+            "need": 44000,
+            "deck": "PLASMA",
+            "discards_left": 1,
+            "hands_left": 4,
+            "deck_size": 35,
+            "current_best_est": 441,
+        }
+        options.update(overrides)
+        return compute_draw_hints(
+            hand,
+            deck,
+            **options,
+        )
+
+    hints = draw_hints()
+    three_kind = next(
+        hint for hint in hints if hint.target == "Three of a Kind"
+    )
+    flush = next(hint for hint in hints if hint.target == "Flush(H)")
+    assert len(three_kind.discard) == 5
+    assert 5 not in three_kind.discard
+    assert 6 not in three_kind.discard
+    assert three_kind.outs == "7×2张"
+    assert three_kind.hit_pct == 27
+    assert three_kind.est_if_hit == 9409
+    assert flush.est_if_hit == 3844
+    assert three_kind.est_if_hit > flush.est_if_hit * 2
+    assert hints[0] == three_kind
+
+    # 命中率不足 15% / est 不够高时不会挤进候选。
+    assert all(
+        hint.target != "Three of a Kind"
+        for hint in draw_hints(current_best_est=10000)
+    )
+    # 能达到过关线时，即使未超过当前最佳 1.5 倍也允许纳入。
+    reachable = draw_hints(current_best_est=7000, need=9000)
+    assert any(
+        hint.target == "Three of a Kind" and hint.est_if_hit == 9409
+        for hint in reachable
+    )
+
+    # 蔚蓝之铃的高亮牌必须被弃掉；对子含高亮牌时不能保留该对子。
+    highlighted_hand = [dict(card) for card in hand]
+    highlighted_hand[4]["highlighted"] = True
+    highlighted_hints = compute_draw_hints(
+        highlighted_hand,
+        deck,
+        hand_levels={"Full House": 3},
+        jokers=jokers,
+        need=44000,
+        deck="PLASMA",
+        discards_left=1,
+        hands_left=4,
+        deck_size=35,
+        current_best_est=441,
+    )
+    highlighted_three = next(
+        hint
+        for hint in highlighted_hints
+        if hint.target == "Three of a Kind"
+    )
+    assert 4 in highlighted_three.discard
+    assert len(highlighted_three.discard) == 5
+
+    highlighted_pair_hand = [dict(card) for card in hand]
+    highlighted_pair_hand[5]["highlighted"] = True
+    highlighted_pair_hints = compute_draw_hints(
+        highlighted_pair_hand,
+        deck,
+        hand_levels={"Full House": 3},
+        jokers=jokers,
+        need=44000,
+        deck="PLASMA",
+        discards_left=1,
+        hands_left=4,
+        deck_size=35,
+        current_best_est=441,
+    )
+    assert all(
+        hint.target != "Three of a Kind"
+        for hint in highlighted_pair_hints
+    )
+
+    # 暗牌公平模式：不读取暗牌身份。
+    hidden_a = [dict(card) for card in hand]
+    hidden_a[0] = C("A", "H", face_down=True)
+    hidden_b = [dict(card) for card in hand]
+    hidden_b[0] = C("2", "S", face_down=True)
+    hidden_hints_a = compute_draw_hints(
+        hidden_a,
+        deck,
+        hand_levels={"Full House": 3},
+        jokers=jokers,
+        need=44000,
+        deck="PLASMA",
+        discards_left=1,
+        hands_left=4,
+        deck_size=35,
+        current_best_est=441,
+    )
+    hidden_hints_b = compute_draw_hints(
+        hidden_b,
+        deck,
+        hand_levels={"Full House": 3},
+        jokers=jokers,
+        need=44000,
+        deck="PLASMA",
+        discards_left=1,
+        hands_left=4,
+        deck_size=35,
+        current_best_est=441,
+    )
+    assert hidden_hints_a == hidden_hints_b
+    assert any(
+        hint.target == "Three of a Kind" for hint in hidden_hints_a
+    )
+
+    for _ in range(10):
+        draw_hints()
+    start = time.perf_counter()
+    for _ in range(200):
+        draw_hints()
+    average = (time.perf_counter() - start) / 200
+    assert average < 0.001, f"draw_hints 单次耗时 {average * 1000:.3f}ms"
+
+
+def test_compute_power_hint_selection_estimation_and_performance() -> None:
+    hint = compute_power_hint(
+        {
+            "Pair": {"level": 3, "played": 2},
+            "Flush": {"level": 1, "played": 10},
+        },
+        hand_levels={"Pair": 3},
+        jokers=[
+            J(
+                "j_abstract",
+                "+3 Mult for each Joker card (+9 Mult)",
+            )
+        ],
+        boss_score=3000,
+    )
+    assert hint is not None
+    assert hint["hand"] == "Pair"
+    assert hint["level"] == 3
+    assert hint["est"] == 806
+    assert hint["calc"] == "62C×13M"
+    assert hint["vs_boss"] == 3000
+    assert hint["hands_est"] == 4
+    assert "unmodeled" not in hint
+
+    # 全为 1 级时按历史 played 选择；都没有则默认 Flush。
+    played_hint = compute_power_hint(
+        {
+            "Flush": {"level": 1, "played": 5},
+            "Pair": {"level": 1, "played": 2},
+        },
+        boss_score=600,
+    )
+    assert played_hint is not None
+    assert played_hint["hand"] == "Flush"
+    assert played_hint["level"] == 1
+    assert played_hint["est"] == 340
+    assert played_hint["hands_est"] == 2
+
+    default_hint = compute_power_hint({}, boss_score=600)
+    assert default_hint is not None
+    assert default_hint["hand"] == "Flush"
+    assert default_hint["level"] == 1
+
+    # 等离子牌组 + 衰减小丑：Flush 基准 85 筹码 ×4 倍率，
+    # Ice Cream +60C、Popcorn +20M、Bootstraps +14M -> 145C×38M -> 91²。
+    plasma_hint = compute_power_hint(
+        {},
+        jokers=[
+            J(
+                "j_ice_cream",
+                "+60筹码 每次出牌后 -5筹码",
+                name="Ice Cream",
+            ),
+            J(
+                "j_popcorn",
+                "+20倍率 每回合结束时 -4倍率",
+                name="Popcorn",
+            ),
+            J(
+                "j_bootstraps",
+                "每拥有$5 +2倍率 （当前为+14倍率）",
+                name="Bootstraps",
+            ),
+        ],
+        deck="PLASMA",
+        boss_score=6000,
+    )
+    assert plasma_hint is not None
+    assert plasma_hint["est"] == 91 * 91 == 8281
+    assert plasma_hint["calc"] == "145C×38M→等离子"
+    assert plasma_hint["hands_est"] == 1
+    assert "unmodeled" not in plasma_hint
+
+    # 公平模式：有翻面小丑时不输出基线。
+    assert (
+        compute_power_hint(
+            {},
+            jokers=[J("j_cavendish", "×3 Mult", face_down=True)],
+        )
+        is None
+    )
+
+    unmodeled_hint = compute_power_hint(
+        {},
+        jokers=[J("j_misprint", "", name="Misprint")],
+    )
+    assert unmodeled_hint is not None
+    assert unmodeled_hint["unmodeled"] == ["Misprint"]
+
+    jokers = [
+        J("j_abstract", "每有一张小丑牌 +3倍率（当前为+9倍率）"),
+        J("j_popcorn", "+20 Mult, -4 Mult per round played"),
+    ]
+    start = time.perf_counter()
+    for _ in range(200):
+        compute_power_hint(
+            {"Pair": {"level": 3, "played": 2}},
+            hand_levels={"Pair": 3},
+            jokers=jokers,
+            deck="PLASMA",
+            boss_score=3000,
+        )
+    average = (time.perf_counter() - start) / 200
+    assert average < 0.001, f"power_hint 单次耗时 {average * 1000:.3f}ms"

@@ -4,9 +4,9 @@ r"""Joker 稀有度、倍率类型与站位敏感牌静态数据。
 只抽取 set='Joker' 的条目（150 张）。稀有度编号：1=Common、2=Uncommon、
 3=Rare、4=Legendary。此文件由只读解析脚本生成，不要凭记忆手改稀有度。
 
-XMULT_JOKERS / PLUS_MULT_JOKERS 是用于站位提醒的保守分类（只供提示，不是
-计分引擎）；POLYCHROME 版小丑在 models 层视作 xMult。游戏或 Mod 更新 Joker
-池后，请重新从 game.lua 生成该模块。
+XMULT_JOKERS / PLUS_MULT_JOKERS / PLUS_CHIPS_JOKERS 是用于站位提醒与
+保守计分分类的集合（只供提示，不是完整计分引擎）；POLYCHROME 版小丑在
+models 层视作 xMult。游戏或 Mod 更新 Joker 池后，请重新从 game.lua 生成该模块。
 """
 
 from __future__ import annotations
@@ -250,6 +250,10 @@ PLUS_MULT_JOKERS: Final[frozenset[str]] = frozenset({
     "j_zany",
 })
 
+PLUS_CHIPS_JOKERS: Final[frozenset[str]] = frozenset({
+    "j_ice_cream",
+})
+
 POSITION_SENSITIVE_JOKERS: Final[frozenset[str]] = frozenset({
     "j_blueprint",
     "j_brainstorm",
@@ -262,5 +266,6 @@ __all__ = [
     "JOKER_RARITIES",
     "XMULT_JOKERS",
     "PLUS_MULT_JOKERS",
+    "PLUS_CHIPS_JOKERS",
     "POSITION_SENSITIVE_JOKERS",
 ]

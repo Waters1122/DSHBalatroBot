@@ -25,7 +25,12 @@ import math
 import re
 from typing import Any, Mapping, Sequence
 
-from joker_data import JOKER_RARITIES, PLUS_MULT_JOKERS, XMULT_JOKERS
+from joker_data import (
+    JOKER_RARITIES,
+    PLUS_CHIPS_JOKERS,
+    PLUS_MULT_JOKERS,
+    XMULT_JOKERS,
+)
 
 
 SUIT_CODES: tuple[str, ...] = ("S", "H", "C", "D")
@@ -391,6 +396,8 @@ def _infer_bonus_unit(context_text: str, key: str | None) -> str | None:
         return "mult"
     if key and key in PLUS_MULT_JOKERS:
         return "mult"
+    if key and key in PLUS_CHIPS_JOKERS:
+        return "chips"
     if has_chips:
         return "chips"
     if has_mult:
@@ -485,6 +492,34 @@ def _parse_effect_bonus(
         )
         _, chips, mult, xmult = chosen
         return chips, mult, xmult
+
+    # 句首就是当前固定加值、后面紧跟衰减说明（如 Ice Cream / Popcorn /
+    # Ramen）。必须锚定句首，避免把“如果…+80筹码”“每拥有$5 +2倍率”
+    # 这类带前置条件的文本误解析成无条件加值。
+    leading_plus = re.match(
+        r"^\+\s*(\d+(?:\.\d+)?)\s*(筹码|Chips?|倍率|倍|Mult)?(?=\s|[,，;；])",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if leading_plus is not None:
+        number = float(leading_plus.group(1))
+        unit = _unit_kind(leading_plus.group(2))
+        if unit is None:
+            unit = _infer_bonus_unit(text, key)
+        if number > 0 and unit == "chips":
+            return number, 0.0, None
+        if number > 0 and unit == "mult":
+            return 0.0, number, None
+    leading_times = re.match(
+        r"^[×xX*]\s*(\d+(?:\.\d+)?)\s*(筹码|Chips?|倍率|倍|Mult)?(?=\s|[,，;；])",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if leading_times is not None:
+        number = float(leading_times.group(1))
+        unit = _unit_kind(leading_times.group(2))
+        if number > 1 and unit != "chips":
+            return 0.0, 0.0, number
 
     # 没有括号时只接受整段就是简单数值的写法，避免解析条件型长句中的公式。
     stripped = text.rstrip(" .。")
@@ -852,6 +887,9 @@ _MODELED_JOKERS = frozenset(
         "j_baseball",
         "j_blackboard",
         "j_blue_joker",
+        "j_ice_cream",
+        "j_popcorn",
+        "j_ramen",
     }
 )
 
@@ -1668,6 +1706,9 @@ def _apply_main_joker_ability(
     elif key in PLUS_MULT_JOKERS:
         if info.parsed_mult > 0:
             mult += info.parsed_mult
+    elif key in PLUS_CHIPS_JOKERS:
+        if info.parsed_chips > 0:
+            chips += info.parsed_chips
     else:
         if info.parsed_chips > 0:
             chips += info.parsed_chips
@@ -1881,7 +1922,8 @@ def evaluate_hand(
     if any(context.cards[index].face_down for index in indices):
         raise ValueError("selected_indices 不能包含背面朝上的暗牌")
     evaluation = _evaluate_indexed(context, indices)
-    return _maybe_reorder_note(context, evaluation, tuple(indices))
+    evaluation = _maybe_reorder_note(context, evaluation, tuple(indices))
+    return _maybe_joker_reorder_note(context, evaluation, tuple(indices))
 
 
 def _maybe_reorder_note(
@@ -1923,7 +1965,7 @@ def _maybe_reorder_note(
             best_indices = alternative
     if best_indices is not None and best_est > evaluation.est * 1.05:
         hint = (
-            f"把 [{best_indices[0]}] 放最左估分可达 ~{best_est}"
+            f"传 move_first={best_indices[0]} 放最左估分可达 ~{best_est}"
         )
         note = (
             f"{evaluation.note}；{hint}"
@@ -1932,6 +1974,185 @@ def _maybe_reorder_note(
         )
         return replace(evaluation, note=note)
     return evaluation
+
+
+_MAX_JOKER_REORDER_CANDIDATES = 12
+
+
+def _context_with_joker_order(
+    context: _EvalContext,
+    order: tuple[int, ...],
+) -> _EvalContext:
+    """按新顺序重组小丑并重新解析复制来源与生效能力计数。"""
+
+    jokers = tuple(context.jokers[index] for index in order)
+    sources = _resolve_joker_sources(jokers)
+    counts = Counter(
+        jokers[source].key
+        for source in sources
+        if source is not None and jokers[source].key
+    )
+    return replace(
+        context,
+        jokers=jokers,
+        joker_sources=sources,
+        key_counts=dict(counts),
+    )
+
+
+def _joker_reorder_options(
+    context: _EvalContext,
+) -> list[tuple[tuple[int, ...], _EvalContext]]:
+    """生成紧凑的小丑重排候选项（公平模式：有暗牌时完全不尝试）。"""
+
+    if any(info.face_down for info in context.jokers):
+        return []
+    if len(context.jokers) < 2:
+        return []
+    blueprint_positions = [
+        position
+        for position, info in enumerate(context.jokers)
+        if info.key == "j_blueprint"
+        and not info.face_down
+        and not info.debuff
+    ]
+    brainstorm_positions = [
+        position
+        for position, info in enumerate(context.jokers)
+        if info.key == "j_brainstorm"
+        and not info.face_down
+        and not info.debuff
+    ]
+    if not blueprint_positions and not brainstorm_positions:
+        return []
+
+    size = len(context.jokers)
+    base_order = tuple(range(size))
+    seen_orders = {base_order}
+    candidate_orders: list[tuple[int, ...]] = []
+
+    def add_order(order: list[int]) -> None:
+        if len(candidate_orders) >= _MAX_JOKER_REORDER_CANDIDATES:
+            return
+        candidate = tuple(order)
+        if candidate in seen_orders:
+            return
+        seen_orders.add(candidate)
+        candidate_orders.append(candidate)
+
+    # Blueprint 复制右侧紧邻小丑：把它移到每个正面可复制目标左侧。
+    for blueprint_position in blueprint_positions:
+        if len(candidate_orders) >= _MAX_JOKER_REORDER_CANDIDATES:
+            break
+        without_blueprint = [
+            position
+            for position in range(size)
+            if position != blueprint_position
+        ]
+        for target_position, target in enumerate(context.jokers):
+            if len(candidate_orders) >= _MAX_JOKER_REORDER_CANDIDATES:
+                break
+            if (
+                target_position == blueprint_position
+                or target.face_down
+                or target.debuff
+                or not target.key
+            ):
+                continue
+            insert_at = without_blueprint.index(target_position)
+            add_order(
+                without_blueprint[:insert_at]
+                + [blueprint_position]
+                + without_blueprint[insert_at:]
+            )
+
+    # Brainstorm 复制最左侧小丑：把每个正面可复制目标移到 [0]。
+    for brainstorm_position in brainstorm_positions:
+        if len(candidate_orders) >= _MAX_JOKER_REORDER_CANDIDATES:
+            break
+        for target_position, target in enumerate(context.jokers):
+            if len(candidate_orders) >= _MAX_JOKER_REORDER_CANDIDATES:
+                break
+            if (
+                target_position == brainstorm_position
+                or target.face_down
+                or target.debuff
+                or not target.key
+            ):
+                continue
+            add_order(
+                [target_position]
+                + [
+                    position
+                    for position in range(size)
+                    if position != target_position
+                ]
+            )
+
+    return [
+        (order, _context_with_joker_order(context, order))
+        for order in candidate_orders
+    ]
+
+
+def _maybe_joker_reorder_note(
+    context: _EvalContext,
+    evaluation: HandEvaluation,
+    indices: tuple[int, ...],
+    *,
+    joker_options: Sequence[
+        tuple[tuple[int, ...], _EvalContext]
+    ] | None = None,
+) -> HandEvaluation:
+    if evaluation.est <= 0:
+        return evaluation
+    if any(info.face_down for info in context.jokers):
+        return evaluation
+    if not any(
+        info.key in {"j_blueprint", "j_brainstorm"}
+        and not info.face_down
+        and not info.debuff
+        for info in context.jokers
+    ):
+        return evaluation
+    options = (
+        list(joker_options)
+        if joker_options is not None
+        else _joker_reorder_options(context)
+    )
+    if not options:
+        return evaluation
+
+    best_order: tuple[int, ...] | None = None
+    best_est = evaluation.est
+    best_clears = evaluation.clears
+    for order, alternative_context in options:
+        alt_evaluation = _evaluate_indexed(
+            alternative_context, indices
+        )
+        if alt_evaluation.est > best_est or (
+            alt_evaluation.clears
+            and not best_clears
+            and alt_evaluation.est >= best_est
+        ):
+            best_order = order
+            best_est = alt_evaluation.est
+            best_clears = alt_evaluation.clears
+    if best_order is None:
+        return evaluation
+    improved = best_est > evaluation.est * 1.05
+    newly_clears = not evaluation.clears and best_clears
+    if not improved and not newly_clears:
+        return evaluation
+
+    hint = (
+        f"先 reorder_jokers(order={list(best_order)}) "
+        f"估分可达 ~{best_est}"
+    )
+    if newly_clears:
+        hint += "，可过关"
+    note = f"{evaluation.note}；{hint}" if evaluation.note else hint
+    return replace(evaluation, note=note)
 
 
 def best_plays(
@@ -1985,36 +2206,59 @@ def best_plays(
         return []
     minimum_size = max(1, len(highlighted))
 
+    def candidate_key(
+        evaluation: HandEvaluation,
+        indices: tuple[int, ...],
+    ) -> tuple[Any, ...]:
+        return (
+            evaluation.est,
+            -evaluation.glass_used,
+            -evaluation.high_value_used,
+            -len(indices),
+            tuple(-index for index in indices),
+        )
+
     best_by_hand: dict[str, tuple[HandEvaluation, tuple[int, ...]]] = {}
+    best_no_glass_by_hand: dict[
+        str, tuple[HandEvaluation, tuple[int, ...]]
+    ] = {}
     for size in range(minimum_size, min(5, len(eligible)) + 1):
         for indices in combinations(eligible, size):
             if highlighted and not highlighted.issubset(indices):
                 continue
             evaluation = _evaluate_indexed(context, indices)
+            current_key = candidate_key(evaluation, indices)
             previous = best_by_hand.get(evaluation.hand)
-            candidate_key = (
-                evaluation.est,
-                -evaluation.glass_used,
-                -evaluation.high_value_used,
-                -size,
-                tuple(-index for index in indices),
-            )
-            if previous is None:
+            if previous is None or current_key > candidate_key(*previous):
                 best_by_hand[evaluation.hand] = (evaluation, indices)
-                continue
-            before_eval, before_indices = previous
-            before_key = (
-                before_eval.est,
-                -before_eval.glass_used,
-                -before_eval.high_value_used,
-                -len(before_indices),
-                tuple(-index for index in before_indices),
-            )
-            if candidate_key > before_key:
-                best_by_hand[evaluation.hand] = (evaluation, indices)
+            if evaluation.glass_used == 0:
+                no_glass_previous = best_no_glass_by_hand.get(
+                    evaluation.hand
+                )
+                if (
+                    no_glass_previous is None
+                    or current_key > candidate_key(*no_glass_previous)
+                ):
+                    best_no_glass_by_hand[evaluation.hand] = (
+                        evaluation,
+                        indices,
+                    )
+
+    entries: list[tuple[HandEvaluation, tuple[int, ...]]] = []
+    for hand, (evaluation, indices) in best_by_hand.items():
+        entries.append((evaluation, indices))
+        if evaluation.glass_used > 0:
+            safety = best_no_glass_by_hand.get(hand)
+            if safety is not None:
+                safety_evaluation, safety_indices = safety
+                if safety_indices != indices and (
+                    safety_evaluation.clears
+                    or safety_evaluation.est >= evaluation.est * 0.5
+                ):
+                    entries.append((safety_evaluation, safety_indices))
 
     ranked: list[tuple[tuple[Any, ...], HandEvaluation, tuple[int, ...]]] = []
-    for evaluation, indices in best_by_hand.values():
+    for evaluation, indices in entries:
         evaluation = _maybe_reorder_note(context, evaluation, indices)
         if evaluation.clears:
             key: tuple[Any, ...] = (
@@ -2038,17 +2282,26 @@ def best_plays(
         ranked.append((key, evaluation, indices))
     ranked.sort(key=lambda item: item[0])
 
-    return [
-        BestPlay(
-            indices=indices,
-            hand=evaluation.hand,
-            est=evaluation.est,
-            clears=evaluation.clears,
-            note=evaluation.note,
-            calc=evaluation.calc,
+    joker_options = _joker_reorder_options(context)
+    result: list[BestPlay] = []
+    for _, evaluation, indices in ranked[:limit]:
+        evaluation = _maybe_joker_reorder_note(
+            context,
+            evaluation,
+            indices,
+            joker_options=joker_options,
         )
-        for _, evaluation, indices in ranked[:limit]
-    ]
+        result.append(
+            BestPlay(
+                indices=indices,
+                hand=evaluation.hand,
+                est=evaluation.est,
+                clears=evaluation.clears,
+                note=evaluation.note,
+                calc=evaluation.calc,
+            )
+        )
+    return result
 
 
 _SUIT_CN_NAMES = {"S": "黑桃", "H": "红桃", "C": "梅花", "D": "方片"}
@@ -2385,19 +2638,22 @@ def compute_draw_hints(
         if not synthetic:
             return 0
         try:
-            evaluation = evaluate_hand(
+            synthetic_context = _build_context(
                 list(synthetic),
-                list(range(len(synthetic))),
-                hand_levels=hand_levels,
-                jokers=jokers,
-                need=need,
-                boss_name=boss_name,
+                hand_levels,
+                jokers,
+                need,
+                boss_name,
                 deck=deck,
                 discards_left=discards_left,
                 hands_left=hands_left,
                 deck_size=deck_size,
                 hand_base_scores=hand_base_scores,
                 played_this_round=played_this_round,
+            )
+            evaluation = _evaluate_indexed(
+                synthetic_context,
+                tuple(range(len(synthetic))),
             )
         except (ValueError, KeyError):
             return 0
@@ -2743,6 +2999,51 @@ def compute_draw_hints(
                         estimate(synthetic_house),
                     )
 
+    # 4) 手里恰好一对：保留对子弃非对子牌，追第 3 张成三条。
+    if (
+        len(pair_ranks) == 1
+        and not trip_ranks
+        and not already_full_house
+    ):
+        pair_rank = pair_ranks[0]
+        pair_positions = rank_positions.get(pair_rank, [])
+        if len(pair_positions) == 2:
+            keep_positions = set(pair_positions)
+            discard = _choose_discard(
+                cards, keep_positions, forced_positions
+            )
+            if discard:
+                outs_count = rank_counts.get(pair_rank, 0)
+                probability = _hypergeom_at_least(
+                    deck_n, outs_count, len(discard), 1
+                )
+                if int(round(probability * 100)) >= 15:
+                    synthetic = [
+                        cards[position]
+                        for position in sorted(keep_positions)
+                    ] + [
+                        PlayCard(
+                            index=0,
+                            rank=pair_rank,
+                            suit=representative_suit,
+                        )
+                    ]
+                    est_if_hit = estimate(synthetic)
+                    if est_if_hit > 0 and (
+                        est_if_hit > current_best_est * 1.5
+                        or (
+                            need is not None
+                            and est_if_hit >= need
+                        )
+                    ):
+                        add_candidate(
+                            discard,
+                            "Three of a Kind",
+                            f"{_display_rank(pair_rank)}×{outs_count}张",
+                            probability,
+                            est_if_hit,
+                        )
+
     def hint_rank(hint: DrawHint) -> tuple[int, int, int, int]:
         can_clear = int(
             need is not None and hint.est_if_hit >= need
@@ -2831,6 +3132,238 @@ def build_deck_summary(cards: Sequence[Any]) -> dict[str, Any] | None:
     return summary
 
 
+_POWER_HINT_DEFAULT_HAND = "Flush"
+_POWER_HINT_BENCHMARKS: dict[str, tuple[tuple[str, str], ...]] = {
+    "High Card": (("A", "S"), ("K", "H"), ("Q", "C"), ("J", "D"), ("9", "S")),
+    "Pair": (("A", "S"), ("A", "H"), ("K", "C"), ("Q", "D"), ("9", "S")),
+    "Two Pair": (
+        ("A", "S"),
+        ("A", "H"),
+        ("K", "C"),
+        ("K", "D"),
+        ("Q", "S"),
+    ),
+    "Three of a Kind": (
+        ("A", "S"),
+        ("A", "H"),
+        ("A", "C"),
+        ("K", "D"),
+        ("Q", "S"),
+    ),
+    "Straight": (
+        ("9", "S"),
+        ("T", "H"),
+        ("J", "C"),
+        ("Q", "D"),
+        ("K", "S"),
+    ),
+    "Flush": (
+        ("A", "S"),
+        ("K", "S"),
+        ("Q", "S"),
+        ("J", "S"),
+        ("9", "S"),
+    ),
+    "Full House": (
+        ("A", "S"),
+        ("A", "H"),
+        ("A", "C"),
+        ("K", "D"),
+        ("K", "S"),
+    ),
+    "Four of a Kind": (
+        ("A", "S"),
+        ("A", "H"),
+        ("A", "C"),
+        ("A", "D"),
+        ("K", "S"),
+    ),
+    "Straight Flush": (
+        ("9", "S"),
+        ("T", "S"),
+        ("J", "S"),
+        ("Q", "S"),
+        ("K", "S"),
+    ),
+    "Five of a Kind": (
+        ("A", "S"),
+        ("A", "H"),
+        ("A", "C"),
+        ("A", "D"),
+        ("A", "S"),
+    ),
+    "Flush House": (
+        ("A", "S"),
+        ("A", "S"),
+        ("A", "S"),
+        ("K", "S"),
+        ("K", "S"),
+    ),
+    "Flush Five": (
+        ("A", "S"),
+        ("A", "S"),
+        ("A", "S"),
+        ("A", "S"),
+        ("A", "S"),
+    ),
+}
+
+
+def _power_stat(stat: Any, name: str, default: Any = None) -> Any:
+    if stat is None:
+        return default
+    if isinstance(stat, Mapping):
+        return stat.get(name, default)
+    return getattr(stat, name, default)
+
+
+def _select_power_hint_hand(
+    hand_stats: Mapping[str, Any] | None,
+    hand_levels: Mapping[str, int] | None,
+) -> tuple[str, int]:
+    stats = hand_stats or {}
+    levels = hand_levels or {}
+    entries: list[tuple[str, int, int]] = []
+    for name in HAND_LEVEL_TABLE:
+        if name not in stats and name not in levels:
+            continue
+        stat = stats.get(name)
+        try:
+            level = max(
+                1,
+                int(
+                    _power_stat(stat, "level", levels.get(name, 1))
+                    or levels.get(name, 1)
+                    or 1
+                ),
+            )
+        except (TypeError, ValueError):
+            level = 1
+        if name in levels:
+            try:
+                level = max(level, int(levels.get(name, 1) or 1))
+            except (TypeError, ValueError):
+                pass
+        try:
+            played = max(0, int(_power_stat(stat, "played", 0) or 0))
+        except (TypeError, ValueError):
+            played = 0
+        entries.append((name, level, played))
+
+    if not entries:
+        return _POWER_HINT_DEFAULT_HAND, 1
+    max_level = max(entry[1] for entry in entries)
+    if max_level > 1:
+        pool = [entry for entry in entries if entry[1] == max_level]
+    else:
+        pool = [entry for entry in entries if entry[2] > 0]
+        if not pool:
+            return _POWER_HINT_DEFAULT_HAND, 1
+    best = max(pool, key=lambda entry: entry[2])
+    return best[0], best[1]
+
+
+def _power_hint_jokers(
+    jokers: Sequence[Any], money: int | None
+) -> list[Any]:
+    """在 effect 缺失当前值时，用公开金币信息兜底 Bootstraps/Bull。"""
+
+    if money is None:
+        return list(jokers)
+    try:
+        current_money = max(0, int(money))
+    except (TypeError, ValueError):
+        return list(jokers)
+    result: list[Any] = []
+    for joker in jokers:
+        info = _parse_joker_info(joker)
+        if info.face_down or info.debuff:
+            result.append(joker)
+            continue
+        effect = info.effect
+        if info.key == "j_bootstraps" and info.parsed_mult <= 0:
+            bonus = 2 * (current_money // 5)
+            effect = f"每拥有 $5 +2倍率（当前为+{bonus}倍率）"
+        elif info.key == "j_bull" and info.parsed_chips <= 0:
+            bonus = 2 * current_money
+            effect = f"每持有 $1 获得 +2筹码（当前为+{bonus}筹码）"
+        else:
+            result.append(joker)
+            continue
+        result.append(
+            {
+                "key": info.key,
+                "effect": effect,
+                "debuff": info.debuff,
+                "face_down": info.face_down,
+                "edition": info.edition,
+                "rarity": info.rarity,
+            }
+        )
+    return result
+
+
+def compute_power_hint(
+    hand_stats: Mapping[str, Any] | None = None,
+    *,
+    hand_levels: Mapping[str, int] | None = None,
+    jokers: Sequence[Any] = (),
+    deck: str | None = None,
+    money: int | None = None,
+    boss_score: int | float | None = None,
+    hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
+) -> dict[str, Any] | None:
+    """SHOP/BLIND_SELECT 的单手常规战力基线；有暗面小丑时返回 None。"""
+
+    joker_infos = tuple(_parse_joker_info(joker) for joker in jokers)
+    if any(info.face_down for info in joker_infos):
+        return None
+    hand, level = _select_power_hint_hand(hand_stats, hand_levels)
+    benchmark = _POWER_HINT_BENCHMARKS[hand]
+    cards = [
+        PlayCard(index=index, rank=rank, suit=suit)
+        for index, (rank, suit) in enumerate(benchmark)
+    ]
+    eval_jokers = _power_hint_jokers(jokers, money)
+    levels = dict(hand_levels or {})
+    levels[hand] = level
+    evaluation = evaluate_hand(
+        cards,
+        list(range(len(cards))),
+        hand_levels=levels,
+        jokers=eval_jokers,
+        deck=deck,
+        hand_base_scores=hand_base_scores,
+    )
+    try:
+        target = (
+            max(0, int(round(float(boss_score))))
+            if boss_score is not None
+            else 0
+        )
+    except (TypeError, ValueError):
+        target = 0
+    est = max(0, int(evaluation.est))
+    hands_est = (
+        max(1, int(math.ceil(target / est))) if target > 0 and est > 0 else 0
+    )
+    hint: dict[str, Any] = {
+        "hand": hand,
+        "level": level,
+        "est": est,
+        "calc": evaluation.calc or "",
+        "vs_boss": target,
+        "hands_est": hands_est,
+    }
+    unmodeled = unmodeled_scoring_jokers(eval_jokers)
+    if unmodeled:
+        hint["unmodeled"] = unmodeled
+    return hint
+
+
+build_power_hint = compute_power_hint
+
+
 __all__ = [
     "BestPlay",
     "DrawHint",
@@ -2843,8 +3376,10 @@ __all__ = [
     "SUIT_CODES",
     "best_plays",
     "build_deck_summary",
+    "build_power_hint",
     "classify_hand",
     "compute_draw_hints",
+    "compute_power_hint",
     "evaluate_hand",
     "is_psychic_boss",
     "normalize_edition",

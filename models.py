@@ -21,6 +21,7 @@ from hand_eval import (
     best_plays as compute_best_plays,
     build_deck_summary,
     compute_draw_hints,
+    compute_power_hint,
     is_psychic_boss,
     normalize_edition,
     normalize_enhancement,
@@ -465,6 +466,24 @@ def _boss_limit_alert(boss: BlindView) -> str:
     return "Boss 限制: 当前为 Boss 盲注，出牌前先确认其效果"
 
 
+def is_verdant_leaf_boss(boss: BlindView | None) -> bool:
+    """识别 Verdant Leaf（含中文效果文本的兼容匹配）。"""
+
+    if boss is None:
+        return False
+    name = " ".join((boss.name or "").split()).lower()
+    effect = " ".join((boss.effect or "").split()).lower()
+    if "verdant leaf" in name or "翠绿之叶" in name:
+        return True
+    compact_effect = "".join(effect.split())
+    if "直到售出1张小丑牌" in compact_effect:
+        return True
+    return (
+        "until 1 joker sold" in effect
+        or "until 1 joker is sold" in effect
+    )
+
+
 def _build_alerts(
     *,
     state_name: str,
@@ -485,7 +504,22 @@ def _build_alerts(
     if state_name == "SELECTING_HAND" and current_blind == "boss":
         boss = blinds.get("boss")
         if boss is not None:
-            alerts.append(_boss_limit_alert(boss))
+            if is_verdant_leaf_boss(boss):
+                if any(card.debuff is True for card in hand):
+                    alerts.append(
+                        "当前所有牌被削弱，立即 shop_action(sell) "
+                        "卖 1 张非核心小丑解除削弱"
+                    )
+                    alerts.append(_boss_limit_alert(boss))
+                else:
+                    name = " ".join((boss.name or "").split())
+                    alerts.append(
+                        f"Boss 限制: {name} — 已卖出小丑解除削弱（当前手牌无 debuff）"
+                        if name
+                        else "Boss 限制: 已卖出小丑解除削弱（当前手牌无 debuff）"
+                    )
+            else:
+                alerts.append(_boss_limit_alert(boss))
 
     # 手牌被强制选中/高亮时紧跟 Boss 限制提醒，避免误弃核心牌。
     if state_name == "SELECTING_HAND":
@@ -559,6 +593,20 @@ def _build_alerts(
             detail = " — ".join(part for part in (name, effect) if part)
             if detail:
                 alerts.append(f"Boss 提醒: {detail}")
+
+    # 3a) Verdant Leaf：商店/选盲阶段切勿提前卖小丑，必须带垫子进 Boss 后卖。
+    if state_name in {"SHOP", "BLIND_SELECT"}:
+        boss = blinds.get("boss")
+        if (
+            boss is not None
+            and is_verdant_leaf_boss(boss)
+            and (boss.status or "").upper() != "DEFEATED"
+        ):
+            alerts.append(
+                "翠绿之叶警告: 切勿在商店提前卖小丑！必须进入 Boss 选牌阶段"
+                "（SELECTING_HAND）后当场卖 1 张小丑才会解除削弱；"
+                "商店阶段请保留/买 1 张便宜垫子小丑带进场"
+            )
 
     # 3b) 满槽跳过带小丑奖励标签的盲注时，后续开包无法靠卖小丑腾位。
     if (
@@ -823,6 +871,13 @@ class StateView(BaseModel):
             "给出至多 3 条基于公开牌堆分布的听牌/弃牌建议；为空时省略。"
         ),
     )
+    power_hint: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "仅 SHOP/BLIND_SELECT 的单手常规战力基线：参考主牌型、等级、"
+            "估分、calc、Boss 目标分与预计手数；有暗面小丑时省略。"
+        ),
+    )
     alerts: list[str] | None = Field(
         default=None, description="当前值得优先处理的一行提醒；没有提醒时省略。"
     )
@@ -1079,6 +1134,36 @@ class StateView(BaseModel):
             joker_limit=joker_limit,
         )
 
+        power_hint_view: dict[str, Any] | None = None
+        if (
+            state_name in {"SHOP", "BLIND_SELECT"}
+            and not any(joker.face_down for joker in joker_views)
+        ):
+            boss_view = blind_views.get("boss")
+            power_stats = {
+                name: {
+                    "level": info.level,
+                    "played": info.played,
+                    "chips": info.chips,
+                    "mult": info.mult,
+                }
+                for name, info in raw.hands.items()
+            }
+            power_hint_view = compute_power_hint(
+                power_stats,
+                hand_levels=hand_levels,
+                jokers=joker_views,
+                deck=raw.deck,
+                money=raw.money,
+                boss_score=(
+                    boss_view.score if boss_view is not None else None
+                ),
+                hand_base_scores={
+                    name: (info.chips, info.mult)
+                    for name, info in raw.hands.items()
+                },
+            )
+
         won_value: bool | None = True if raw.won else None
         if (
             state_name == "GAME_OVER"
@@ -1128,6 +1213,7 @@ class StateView(BaseModel):
             best_plays=best_play_views,
             eval_unmodeled=eval_unmodeled,
             draw_hints=draw_hint_views,
+            power_hint=power_hint_view,
             alerts=alerts or None,
         )
 

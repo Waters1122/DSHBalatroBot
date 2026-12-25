@@ -2083,6 +2083,292 @@ def test_state_view_draw_hints_highlighted_and_hidden_are_fair() -> None:
     )
 
 
+def test_state_view_projects_joker_reorder_and_no_glass_safety_candidates() -> None:
+    straight_view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "deck": "PLASMA",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 3},
+            "blinds": {
+                "small": {
+                    "type": "SMALL",
+                    "status": "CURRENT",
+                    "name": "Small Blind",
+                    "score": 3000,
+                }
+            },
+            "hand": {
+                "count": 5,
+                "limit": 8,
+                "cards": [
+                    _raw_play_card("J", "Spades"),
+                    _raw_play_card("T", "Clubs"),
+                    _raw_play_card("9", "Diamonds"),
+                    _raw_play_card("8", "Clubs"),
+                    _raw_play_card("7", "Clubs"),
+                ],
+            },
+            "jokers": {
+                "count": 5,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_smiley",
+                        effect="打出的人头牌 在计分时 给予+5倍率",
+                    ),
+                    _raw_joker(
+                        "j_lusty_joker",
+                        effect="打出的 红桃花色牌 在计分时给予+3倍率",
+                        edition="HOLO",
+                    ),
+                    _raw_joker(
+                        "j_photograph",
+                        effect="打出的第一张人头牌 在计分时 会给予X2倍率",
+                    ),
+                    _raw_joker(
+                        "j_blueprint",
+                        effect="复制 右侧小丑牌的能力",
+                    ),
+                    _raw_joker(
+                        "j_trio",
+                        effect="如果打出的牌中 包含三条 X3倍率",
+                    ),
+                ],
+            },
+        }
+    )
+    assert straight_view.best_plays is not None
+    straight = next(
+        play
+        for play in straight_view.best_plays
+        if play.hand == "Straight"
+    )
+    assert straight.est == 2601 and straight.clears is False
+    assert straight.note is not None
+    assert "reorder_jokers(order=[0, 1, 3, 2, 4])" in straight.note
+    assert "~3600" in straight.note and "可过关" in straight.note
+    dumped_straight = next(
+        play
+        for play in straight_view.to_dict()["best_plays"]
+        if play["hand"] == "Straight"
+    )
+    assert dumped_straight["note"] == straight.note
+
+    hand = [
+        _raw_play_card("A", "Clubs", enhancement="Glass Card"),
+        _raw_play_card("A", "Diamonds"),
+        _raw_play_card("K", "Hearts"),
+        _raw_play_card("K", "Clubs"),
+        _raw_play_card("K", "Diamonds"),
+        _raw_play_card("T", "Clubs"),
+        _raw_play_card("T", "Diamonds"),
+        _raw_play_card("3", "Hearts"),
+        _raw_play_card("2", "Diamonds"),
+    ]
+    full_house_view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "deck": "PLASMA",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 3},
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "CURRENT",
+                    "name": "The Pillar",
+                    "effect": "在这一底注中 打出过的牌都被削弱",
+                    "score": 20000,
+                }
+            },
+            "hand": {"count": 9, "limit": 9, "cards": hand},
+            "jokers": {
+                "count": 5,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_gluttenous_joker",
+                        effect="打出的 梅花花色牌 在计分时给予+3倍率",
+                    ),
+                    _raw_joker(
+                        "j_smiley",
+                        effect="打出的人头牌 在计分时 给予+5倍率",
+                    ),
+                    _raw_joker("j_juggler", effect="手牌上限+1"),
+                    _raw_joker(
+                        "j_blueprint",
+                        effect="复制 右侧小丑牌的能力",
+                    ),
+                    _raw_joker(
+                        "j_trio",
+                        effect="如果打出的牌中 包含三条 X3倍率",
+                    ),
+                ],
+            },
+            "hands": {
+                "Full House": {
+                    "order": 7,
+                    "level": 3,
+                    "chips": 90,
+                    "mult": 8,
+                    "played": 3,
+                    "played_this_round": 0,
+                }
+            },
+        }
+    )
+    assert full_house_view.best_plays is not None
+    assert len(full_house_view.best_plays) <= 4
+    full_houses = [
+        play
+        for play in full_house_view.best_plays
+        if play.hand == "Full House"
+    ]
+    assert len(full_houses) == 2
+    assert full_houses[0].indices == [2, 3, 4, 5, 6]
+    assert full_houses[0].est == 40000 and full_houses[0].clears is True
+    assert full_houses[0].note is None
+    assert full_houses[1].indices == [0, 1, 2, 3, 4]
+    assert full_houses[1].est == 56169 and full_houses[1].clears is True
+    assert full_houses[1].note is not None
+    assert "玻璃" in full_houses[1].note
+    dumped_full_houses = [
+        play
+        for play in full_house_view.to_dict()["best_plays"]
+        if play["hand"] == "Full House"
+    ]
+    assert [play["indices"] for play in dumped_full_houses] == [
+        [2, 3, 4, 5, 6],
+        [0, 1, 2, 3, 4],
+    ]
+
+
+def test_state_view_projects_draw_hints_pair_to_trips_from_snapshot() -> None:
+    rank_counts = {
+        "A": 1,
+        "K": 3,
+        "Q": 1,
+        "J": 3,
+        "T": 1,
+        "9": 3,
+        "8": 2,
+        "7": 2,
+        "6": 2,
+        "5": 3,
+        "4": 6,
+        "3": 4,
+        "2": 4,
+    }
+    suit_counts = {
+        "Spades": 10,
+        "Hearts": 6,
+        "Clubs": 10,
+        "Diamonds": 9,
+    }
+    deck = [
+        _raw_play_card(rank, suit)
+        for rank, suit in zip(
+            [
+                rank
+                for rank, count in rank_counts.items()
+                for _ in range(count)
+            ],
+            [
+                suit
+                for suit, count in suit_counts.items()
+                for _ in range(count)
+            ],
+        )
+    ]
+    assert len(deck) == 35
+    view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "deck": "PLASMA",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 1},
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "CURRENT",
+                    "name": "The Wheel",
+                    "effect": "抽到的牌 会是背面朝上",
+                    "score": 44000,
+                }
+            },
+            "hand": {
+                "count": 8,
+                "limit": 8,
+                "cards": [
+                    _raw_play_card("A", "Hearts"),
+                    _raw_play_card("K", "Hearts"),
+                    _raw_play_card("Q", "Clubs"),
+                    _raw_play_card("9", "Hearts"),
+                    _raw_play_card(
+                        "8", "Clubs", enhancement="Glass Card"
+                    ),
+                    _raw_play_card("7", "Spades"),
+                    _raw_play_card("7", "Hearts"),
+                    _raw_play_card("5", "Diamonds"),
+                ],
+            },
+            "jokers": {
+                "count": 5,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_smiley",
+                        effect="打出的人头牌 在计分时 给予+5倍率",
+                    ),
+                    _raw_joker(
+                        "j_lusty_joker",
+                        effect="打出的 红桃花色牌 在计分时给予+3倍率",
+                        edition="HOLO",
+                    ),
+                    _raw_joker(
+                        "j_photograph",
+                        effect="打出的第一张人头牌 在计分时 会给予X2倍率",
+                    ),
+                    _raw_joker(
+                        "j_blueprint",
+                        effect="复制 右侧小丑牌的能力",
+                    ),
+                    _raw_joker(
+                        "j_trio",
+                        effect="如果打出的牌中 包含三条 X3倍率",
+                    ),
+                ],
+            },
+            "cards": {"count": 35, "limit": 0, "cards": deck},
+            "hands": {
+                "Full House": {
+                    "order": 7,
+                    "level": 3,
+                    "chips": 90,
+                    "mult": 8,
+                    "played": 4,
+                    "played_this_round": 0,
+                }
+            },
+        }
+    )
+    assert view.best_plays is not None
+    assert all(not play.clears for play in view.best_plays)
+    assert view.draw_hints is not None
+    three_kind = next(
+        hint for hint in view.draw_hints if hint.target == "Three of a Kind"
+    )
+    flush = next(
+        hint for hint in view.draw_hints if hint.target == "Flush(H)"
+    )
+    assert three_kind.discard == [0, 1, 2, 3, 7]
+    assert three_kind.outs == "7×2张"
+    assert three_kind.hit_pct == 27
+    assert three_kind.est_if_hit == 9409
+    assert flush.est_if_hit == 3844
+    assert view.draw_hints[0].target == "Three of a Kind"
+    dumped = view.to_dict()
+    assert dumped["draw_hints"][0]["target"] == "Three of a Kind"
+    assert dumped["draw_hints"][0]["est_if_hit"] == 9409
+
+
 @pytest.mark.parametrize("state_name", ["SHOP", "SMODS_BOOSTER_OPENED"])
 def test_shop_like_states_include_played_hand_stats(
     state_name: str,
@@ -2134,3 +2420,233 @@ def test_shop_like_states_include_played_hand_stats(
     )
     assert selecting.hand_stats is not None
     assert set(selecting.hand_stats) == {"Pair"}
+
+
+def test_verdant_leaf_alerts_in_shop_blind_select_and_selecting_hand() -> None:
+    boss = {
+        "type": "BOSS",
+        "status": "UPCOMING",
+        "name": "The Verdant Leaf",
+        "effect": "All cards are debuffed until 1 Joker sold",
+        "score": 1200,
+    }
+    shop = StateView.from_raw(
+        {
+            "state": "SHOP",
+            "ante_num": 3,
+            "money": 10,
+            "blinds": {"boss": boss},
+        }
+    )
+    shop_alerts = shop.alerts or []
+    warning = next(
+        alert for alert in shop_alerts if alert.startswith("翠绿之叶警告")
+    )
+    assert "切勿在商店提前卖小丑" in warning
+    assert "SELECTING_HAND" in warning
+    assert "当场卖 1 张小丑" in warning
+    assert "垫子小丑" in warning
+
+    # 通过中文效果文本也能识别（即便 Boss 名称不是 The Verdant Leaf）。
+    preview = StateView.from_raw(
+        {
+            "state": "BLIND_SELECT",
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "SELECT",
+                    "name": "Custom Boss",
+                    "effect": "所有牌被削弱，直到售出1张小丑牌",
+                    "score": 1200,
+                }
+            },
+        }
+    )
+    assert any(
+        alert.startswith("翠绿之叶警告")
+        for alert in (preview.alerts or [])
+    )
+
+    current_blinds = {
+        "boss": {
+            "type": "BOSS",
+            "status": "CURRENT",
+            "name": "The Verdant Leaf",
+            "effect": "All cards are debuffed until 1 Joker sold",
+            "score": 600,
+        }
+    }
+    active = _selecting_view(
+        [_raw_play_card("9", "Hearts", debuff=True)],
+        blinds=current_blinds,
+    )
+    active_alerts = active.alerts or []
+    assert active_alerts[0].startswith("当前所有牌被削弱")
+    assert "shop_action(sell)" in active_alerts[0]
+    assert "非核心小丑" in active_alerts[0]
+    assert any(
+        alert.startswith("Boss 限制:")
+        for alert in active_alerts[1:]
+    )
+
+    cleared = _selecting_view(
+        [_raw_play_card("9", "Hearts", debuff=False)],
+        blinds=current_blinds,
+    )
+    cleared_alerts = cleared.alerts or []
+    assert not any(
+        "当前所有牌被削弱" in alert or "shop_action(sell)" in alert
+        for alert in cleared_alerts
+    )
+    assert any("已卖出小丑解除削弱" in alert for alert in cleared_alerts)
+
+
+def test_decay_jokers_are_clean_in_eval_unmodeled() -> None:
+    view = _selecting_view(
+        [_raw_play_card("9", "Hearts")],
+        joker_cards=[
+            _raw_joker(
+                "j_ice_cream",
+                effect="+60筹码 每次出牌后 -5筹码",
+                label="Ice Cream",
+            ),
+            _raw_joker(
+                "j_popcorn",
+                effect="+20倍率 每回合结束时 -4倍率",
+                label="Popcorn",
+            ),
+            _raw_joker(
+                "j_ramen",
+                effect="X2倍率 每弃掉1张牌失去X0.01倍率",
+                label="Ramen",
+            ),
+            _raw_joker(
+                "j_bootstraps",
+                effect="每拥有$5 +2倍率 （当前为+14倍率）",
+                label="Bootstraps",
+            ),
+        ],
+    )
+    assert view.eval_unmodeled is None
+    assert "eval_unmodeled" not in view.to_dict()
+
+
+def test_power_hint_projection_fairness_and_stage_boundaries() -> None:
+    shop = StateView.from_raw(
+        {
+            "state": "SHOP",
+            "money": 20,
+            "hands": {
+                "Pair": {
+                    "level": 3,
+                    "chips": 40,
+                    "mult": 4,
+                    "played": 2,
+                },
+                "Flush": {
+                    "level": 1,
+                    "chips": 35,
+                    "mult": 4,
+                    "played": 10,
+                },
+            },
+            "jokers": {
+                "count": 1,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_abstract",
+                        effect="+3 Mult for each Joker card (+9 Mult)",
+                    )
+                ],
+            },
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "UPCOMING",
+                    "name": "The Hook",
+                    "score": 3000,
+                }
+            },
+        }
+    )
+    assert shop.power_hint == {
+        "hand": "Pair",
+        "level": 3,
+        "est": 806,
+        "calc": "62C×13M",
+        "vs_boss": 3000,
+        "hands_est": 4,
+    }
+    assert shop.to_dict()["power_hint"] == shop.power_hint
+
+    blind_select = StateView.from_raw(
+        {
+            "state": "BLIND_SELECT",
+            "hands": {
+                "High Card": {
+                    "level": 1,
+                    "chips": 5,
+                    "mult": 1,
+                    "played": 7,
+                },
+                "Flush": {
+                    "level": 1,
+                    "chips": 35,
+                    "mult": 4,
+                    "played": 10,
+                },
+            },
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "SELECT",
+                    "name": "The Hook",
+                    "score": 600,
+                }
+            },
+        }
+    )
+    assert blind_select.power_hint is not None
+    assert blind_select.power_hint["hand"] == "Flush"
+    assert blind_select.power_hint["est"] == 340
+    assert blind_select.power_hint["hands_est"] == 2
+
+    selecting = _selecting_view([_raw_play_card("9", "Hearts")])
+    assert selecting.power_hint is None
+    assert "power_hint" not in selecting.to_dict()
+
+    hidden_shop = StateView.from_raw(
+        {
+            "state": "SHOP",
+            "jokers": {
+                "count": 1,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_cavendish",
+                        hidden=True,
+                        effect="×3 Mult",
+                        label="Cavendish",
+                    )
+                ],
+            },
+        }
+    )
+    assert hidden_shop.power_hint is None
+    assert "power_hint" not in hidden_shop.to_dict()
+
+    unmodeled_shop = StateView.from_raw(
+        {
+            "state": "SHOP",
+            "jokers": {
+                "count": 1,
+                "limit": 5,
+                "cards": [
+                    _raw_joker("j_misprint", effect="", label="Misprint")
+                ],
+            },
+        }
+    )
+    assert unmodeled_shop.power_hint is not None
+    assert unmodeled_shop.power_hint["unmodeled"] == ["Misprint"]

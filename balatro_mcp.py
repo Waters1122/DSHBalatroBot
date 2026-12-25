@@ -19,7 +19,12 @@ from fastmcp import FastMCP
 from pydantic import Field, ValidationError
 
 from balatro_rpc import BalatroRPC, BalatroRPCError, RPCBackend, create_rpc
-from models import RawGameState, StateView, shop_offers
+from models import (
+    RawGameState,
+    StateView,
+    is_verdant_leaf_boss,
+    shop_offers,
+)
 from run_notes import (
     RunNotesError,
     append_note as persist_note,
@@ -38,6 +43,8 @@ START_MENU_TIMEOUT_SECONDS = 2.0
 CASH_OUT_SETTLE_TIMEOUT_SECONDS = 1.0
 CASH_OUT_SETTLE_POLL_INTERVAL = 0.05
 CASH_OUT_SETTLE_CONFIRMATIONS = 2
+SELL_SETTLE_TIMEOUT_SECONDS = 0.8
+SELL_SETTLE_POLL_INTERVAL = 0.05
 START_DECK_ENUMS = (
     "RED",
     "BLUE",
@@ -396,6 +403,63 @@ async def _settle_cash_out_view(
     return last
 
 
+def _is_all_hand_debuffed(view: StateView) -> bool:
+    return bool(view.hand) and all(card.debuff is True for card in view.hand)
+
+
+def _sell_needs_verdant_settle(
+    pre_view: StateView,
+    post_view: StateView,
+    *,
+    joker_sold: bool,
+) -> bool:
+    if not joker_sold or pre_view.state != "SELECTING_HAND":
+        return False
+    if post_view.state != "SELECTING_HAND":
+        return False
+    if not _is_all_hand_debuffed(post_view):
+        return False
+    if pre_view.current_blind != "boss":
+        return False
+    boss = pre_view.blinds.get("boss")
+    if is_verdant_leaf_boss(boss):
+        return True
+    return any(card.debuff is True for card in pre_view.hand)
+
+
+async def _settle_verdant_leaf_sell_view(
+    backend: RPCBackend,
+    view: StateView,
+    *,
+    timeout: float,
+    poll_interval: float,
+    overlay_tracker: "_OverlayLaunchTracker | None" = None,
+) -> StateView:
+    """短轮询等待 Verdant Leaf 卖小丑后的 debuff 解除；超时返回最新状态。"""
+
+    if timeout <= 0 or not _is_all_hand_debuffed(view):
+        return view
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    last = view
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        delay = min(max(poll_interval, 0.0), remaining)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        _, candidate = await _fetch_state(
+            backend, overlay_tracker=overlay_tracker
+        )
+        last = candidate
+        if candidate.state != "SELECTING_HAND":
+            return candidate
+        if not _is_all_hand_debuffed(candidate):
+            return candidate
+    return last
+
+
 def _range_hint(total: int) -> str:
     if total <= 0:
         return "当前没有有效索引"
@@ -528,6 +592,8 @@ def create_server(
     notes_path: str | os.PathLike[str] | None = None,
     cash_out_settle_timeout: float | None = None,
     cash_out_settle_poll_interval: float | None = None,
+    sell_settle_timeout: float | None = None,
+    sell_settle_poll_interval: float | None = None,
 ) -> FastMCP:
     """组装并返回注册了 10 个工具的 FastMCP Server。"""
 
@@ -541,6 +607,16 @@ def create_server(
         CASH_OUT_SETTLE_POLL_INTERVAL
         if cash_out_settle_poll_interval is None
         else cash_out_settle_poll_interval
+    )
+    sell_timeout = (
+        SELL_SETTLE_TIMEOUT_SECONDS
+        if sell_settle_timeout is None
+        else sell_settle_timeout
+    )
+    sell_poll_interval = (
+        SELL_SETTLE_POLL_INTERVAL
+        if sell_settle_poll_interval is None
+        else sell_settle_poll_interval
     )
     overlay_tracker = _OverlayLaunchTracker()
     server = FastMCP(
@@ -831,10 +907,22 @@ def create_server(
                 )
                 if index < joker_count:
                     params: dict[str, Any] = {"joker": index}
+                    joker_sold = True
                 else:
                     params = {"consumable": index - joker_count}
+                    joker_sold = False
                 _record_thought(view, "shop:sell", thought)
                 new_view = await _call_and_view(rpc, "sell", params)
+                if _sell_needs_verdant_settle(
+                    view, new_view, joker_sold=joker_sold
+                ):
+                    new_view = await _settle_verdant_leaf_sell_view(
+                        rpc,
+                        new_view,
+                        timeout=sell_timeout,
+                        poll_interval=sell_poll_interval,
+                        overlay_tracker=overlay_tracker,
+                    )
                 return _state_response(new_view)
 
             if action == "reroll":

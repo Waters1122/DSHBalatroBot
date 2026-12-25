@@ -265,6 +265,7 @@ class MockRPC:
         self._discard_pile: list[dict[str, Any]] = []
         self.hand: list[dict[str, Any]] = []
         self.jokers: list[dict[str, Any]] = []
+        self.joker_limit = 5
         self.consumables: list[dict[str, Any]] = []
         self._shop_cards: list[dict[str, Any]] = []
         self._vouchers: list[dict[str, Any]] = []
@@ -388,7 +389,13 @@ class MockRPC:
         self._rng.shuffle(rest)
         return front + rest
 
-    def _new_joker(self, key: str, *, in_shop: bool = False) -> dict[str, Any]:
+    def _new_joker(
+        self,
+        key: str,
+        *,
+        in_shop: bool = False,
+        edition: str | None = None,
+    ) -> dict[str, Any]:
         label, effect, owned_sell, shop_buy = _JOKER_SPECS[key]
         return self._make_card(
             key,
@@ -397,7 +404,15 @@ class MockRPC:
             effect=effect,
             sell=(max(1, shop_buy // 2) if in_shop else owned_sell),
             buy=shop_buy if in_shop else 0,
+            edition=edition,
         )
+
+    @staticmethod
+    def _is_negative(card: Mapping[str, Any]) -> bool:
+        modifier = card.get("modifier")
+        if not isinstance(modifier, Mapping):
+            return False
+        return str(modifier.get("edition") or "").strip().upper() == "NEGATIVE"
 
     def _new_consumable(
         self, key: str, *, in_shop: bool = False
@@ -522,7 +537,7 @@ class MockRPC:
                 "chips": self.chips,
             },
             "blinds": copy.deepcopy(self.blinds),
-            "jokers": self._area(self.jokers, 5),
+            "jokers": self._area(self.jokers, self.joker_limit),
             "consumables": self._area(self.consumables, 2),
             "cards": self._area(self._draw_pile, 0),
         }
@@ -729,10 +744,12 @@ class MockRPC:
     def _open_pack(self, pack: dict[str, Any]) -> None:
         kind = pack["key"]
         self.pack_kind = kind
-        self.pack_cards = [
-            self._new_consumable(key)
-            for key in _PACK_CONTENTS.get(kind, ())
-        ]
+        self.pack_cards = []
+        for key in _PACK_CONTENTS.get(kind, ()):
+            if key.startswith("j_"):
+                self.pack_cards.append(self._new_joker(key))
+            else:
+                self.pack_cards.append(self._new_consumable(key))
         self._pack_choices_left = 2 if "mega" in kind else 1
         self.phase = "SMODS_BOOSTER_OPENED"
         # 开包时展示 5 张手牌供塔罗/幻灵牌选目标（与游戏里开包时的选牌区对应）。
@@ -1007,12 +1024,19 @@ class MockRPC:
         if kind == "card":
             key = card["key"]
             if key.startswith("j_"):
-                if len(self.jokers) >= 5:
-                    self._fail(method, "NOT_ALLOWED", "小丑牌槽位已满（5/5）")
+                is_negative = self._is_negative(card)
+                if len(self.jokers) >= self.joker_limit and not is_negative:
+                    self._fail(
+                        method,
+                        "NOT_ALLOWED",
+                        f"小丑牌槽位已满（{len(self.jokers)}/{self.joker_limit}）",
+                    )
                 source.pop(index)
                 self.money -= price
                 card["cost"]["buy"] = 0
                 self.jokers.append(card)
+                if is_negative:
+                    self.joker_limit += 1
             elif key.startswith("c_"):
                 if len(self.consumables) >= 2:
                     self._fail(method, "NOT_ALLOWED", "消耗牌槽位已满（2/2）")
@@ -1045,6 +1069,8 @@ class MockRPC:
                 method, params["consumable"], len(target), "consumable"
             )
         card = target.pop(index)
+        if kind == "joker" and self._is_negative(card):
+            self.joker_limit = max(0, self.joker_limit - 1)
         self.money += card["cost"]["sell"]
         return self._snapshot()
 
@@ -1088,6 +1114,26 @@ class MockRPC:
         index = self._index(method, card_value, len(self.pack_cards), "pack card")
         chosen = self.pack_cards[index]
         key = chosen["key"]
+        if key.startswith("j_"):
+            is_negative = self._is_negative(chosen)
+            if len(self.jokers) >= self.joker_limit and not is_negative:
+                self._fail(
+                    method,
+                    "NOT_ALLOWED",
+                    f"小丑牌槽位已满（{len(self.jokers)}/{self.joker_limit}）",
+                )
+            params_targets = params.get("targets")
+            if params_targets not in (None, []):
+                self._fail(method, "BAD_REQUEST", f"{key} 不需要目标手牌")
+            del self.pack_cards[index]
+            chosen["cost"]["buy"] = 0
+            self.jokers.append(chosen)
+            if is_negative:
+                self.joker_limit += 1
+            self._pack_choices_left -= 1
+            if self._pack_choices_left <= 0 or not self.pack_cards:
+                self._close_pack()
+            return self._snapshot()
         targets = self._validate_targets(method, key, params.get("targets"))
         self._apply_consumable_effect(method, key, targets)
         del self.pack_cards[index]
