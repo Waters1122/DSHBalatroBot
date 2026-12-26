@@ -1293,11 +1293,21 @@ class CosyVoiceLocalBackend:
                     iterator = response.iter_bytes(chunk_size=None)
                 except TypeError:
                     iterator = response.iter_bytes()
+                carry = b""
                 for chunk in iterator:
                     if stop_event is not None and stop_event.is_set():
                         raise LocalTTSCancelled("CosyVoice 流式合成已取消")
-                    if chunk:
-                        yield bytes(chunk)
+                    if not chunk:
+                        continue
+                    data = carry + bytes(chunk) if carry else bytes(chunk)
+                    if len(data) % 2:
+                        carry = data[-1:]
+                        data = data[:-1]
+                    else:
+                        carry = b""
+                    if data:
+                        # 只输出完整的 16-bit PCM 帧，避免奇数长度导致字节错位。
+                        yield data
                 if stop_event is not None and stop_event.is_set():
                     raise LocalTTSCancelled("CosyVoice 流式合成已取消")
         except LocalTTSCancelled:
@@ -1670,8 +1680,13 @@ class WinMMWaveOutPlayer:
         cancel_check: Callable[[], bool] | None = None,
         poll_interval: float = 0.005,
         queue_depth: int = 4,
+        tail_silence_ms: int = 40,
     ) -> bool:
-        """单次打开设备并连续播放多个到达的 PCM chunk；返回是否完整播完。"""
+        """单次打开设备并连续播放多个到达的 PCM chunk；返回是否完整播完。
+
+        自动跨 chunk 做 2 字节 PCM 帧对齐；全部音频提交后追加
+        40ms 零值尾垫，并在所有 WAVEHDR 收到 WHDR_DONE 后才返回。
+        """
 
         rate = int(sample_rate if sample_rate is not None else self.sample_rate)
         internal_stop = threading.Event()
@@ -1725,6 +1740,10 @@ class WinMMWaveOutPlayer:
         )
         thread.start()
         completed = False
+        carry = b""
+        enqueued_audio = False
+        tail_enqueued = False
+        tail_ms = max(0, int(tail_silence_ms))
         try:
             while True:
                 if should_stop():
@@ -1739,11 +1758,26 @@ class WinMMWaveOutPlayer:
                     if should_stop():
                         self.abort()
                         return False
-                    self.enqueue(chunk, sample_rate=rate)
+                    data = carry + chunk if carry else chunk
+                    if len(data) % 2:
+                        carry = data[-1:]
+                        data = data[:-1]
+                    else:
+                        carry = b""
+                    if data:
+                        self.enqueue(data, sample_rate=rate)
+                        enqueued_audio = True
                 if producer_error:
                     self.abort()
                     raise producer_error[0]
                 if producer_done.is_set() and pcm_queue.empty():
+                    if not tail_enqueued:
+                        carry = b""
+                        if enqueued_audio and tail_ms > 0:
+                            tail_bytes = int(round(rate * tail_ms / 1000.0)) * 2
+                            if tail_bytes > 0:
+                                self.enqueue(bytes(tail_bytes), sample_rate=rate)
+                        tail_enqueued = True
                     while self.active_buffers > 0:
                         if should_stop():
                             self.abort()
@@ -1818,7 +1852,16 @@ class WinMMWaveOutPlayer:
                 self._winmm.waveOutReset(self._handle)
             except Exception as exc:  # noqa: BLE001
                 _log(f"waveOutReset 异常：{exc}")
-            # Reset 后 WinMM 将所有排队缓冲标记为 done；逐个 Unprepare 并清空。
+            # Reset 后等待驱动把所有已提交缓冲标记为 WHDR_DONE，再 Unprepare；
+            # 期间 active 列表持续持有 header/buffer 引用，避免 DMA 读到已释放内存。
+            deadline = time.monotonic() + 0.05
+            while self._active and time.monotonic() < deadline:
+                if all(
+                    int(active.header.dwFlags) & WHDR_DONE
+                    for active in self._active
+                ):
+                    break
+                time.sleep(0.002)
             for active in list(self._active):
                 self._safe_unprepare(active.header)
             self._active.clear()

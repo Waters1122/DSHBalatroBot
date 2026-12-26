@@ -740,3 +740,22 @@ def test_thought_tts_auto_cosyvoice_warmup_failure_falls_back_to_sapi(
         assert any(pcm == b"PCM:sapi" for pcm, _ in player.enqueued)
     finally:
         tts.close()
+
+
+def test_cosy_backend_synthesize_stream_aligns_odd_http_chunks() -> None:
+    client = FakeCosyClient(
+        stream_factory=lambda url, payload, headers: FakeCosyResponse(
+            200,
+            chunks=[b"\x01\x02\x03", b"\x04\x05"],
+            headers={"content-type": "audio/pcm; rate=24000"},
+        )
+    )
+    backend = tts_local.CosyVoiceLocalBackend(
+        url="http://127.0.0.1:18923",
+        client=client,
+        popen=lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应拉起")),
+    )
+    chunks = list(backend.synthesize_stream("奇数长度分片测试"))
+    assert all(len(chunk) > 0 and len(chunk) % 2 == 0 for chunk in chunks)
+    # 跨 chunk 保留 1 字节并凑成完整的 int16 帧；流末尾孤立的奇数字节丢弃。
+    assert b"".join(chunks) == b"\x01\x02\x03\x04"

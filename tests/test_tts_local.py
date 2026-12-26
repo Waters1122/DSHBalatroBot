@@ -647,11 +647,14 @@ def test_winmm_play_stream_single_open_and_continuous_chunks() -> None:
     # 多个 chunk 连续喂入，只打开一次设备，不重建/关闭。
     assert fake.calls.count("open") == 1
     assert fake.calls.count("close") == 0
-    assert b"".join(fake.buffers) == first + second
+    tail_bytes = int(round(24000 * 40 / 1000.0)) * 2
+    assert b"".join(fake.buffers) == first + second + bytes(tail_bytes)
     assert player.is_open is True
     # 音量仍按入队时实时生效。
     player.set_volume(50)
-    assert player.play_stream(iter([first]), 24000, stop_event=threading.Event()) is True
+    assert player.play_stream(
+        iter([first]), 24000, stop_event=threading.Event(), tail_silence_ms=0
+    ) is True
     assert fake.calls.count("open") == 1
     assert fake.buffers[-1] == array.array(
         "h", [50, -50] * 2400
@@ -712,6 +715,106 @@ def test_winmm_play_stream_propagates_producer_error() -> None:
     with pytest.raises(tts_local.LocalTTSError, match="生成中断"):
         player.play_stream(broken(), 24000, stop_event=threading.Event())
     assert "reset" in fake.calls
+
+
+def test_winmm_play_stream_aligns_odd_chunks_and_appends_tail_silence() -> None:
+    fake = ImmediateDoneWaveOut()
+    player = tts_local.WinMMWaveOutPlayer(
+        fake, sample_rate=24000, volume=100, chunk_ms=100
+    )
+    # 第一块 5 字节（奇数）、第二块 3 字节（奇数），拼接后是完整的
+    # 4 个 int16 采样 [1, 2, 3, 4]；不能被逐块截断导致字节错位。
+    chunks = [
+        b"\x01\x00\x02\x00\x03",
+        b"\x00\x04\x00",
+    ]
+    assert player.play_stream(
+        iter(chunks), 24000, stop_event=threading.Event()
+    ) is True
+    expected_audio = array.array("h", [1, 2, 3, 4]).tobytes()
+    tail_bytes = int(round(24000 * 40 / 1000.0)) * 2
+    payload = b"".join(fake.buffers)
+    assert payload == expected_audio + bytes(tail_bytes)
+    assert payload.endswith(bytes(tail_bytes))
+    player.close()
+
+
+def test_winmm_play_stream_waits_for_all_headers_done() -> None:
+    fake = FakeWaveOut()
+    player = tts_local.WinMMWaveOutPlayer(
+        fake, sample_rate=24000, volume=100, chunk_ms=100
+    )
+    results: list[bool] = []
+    thread = threading.Thread(
+        target=lambda: results.append(
+            player.play_stream(
+                iter([b"\x01\x00" * 10]),
+                24000,
+                stop_event=threading.Event(),
+                tail_silence_ms=0,
+            )
+        ),
+        daemon=True,
+    )
+    thread.start()
+    _wait_until(lambda: fake.calls.count("write") >= 1)
+    time.sleep(0.03)
+    assert thread.is_alive() is True
+    assert player.active_buffers == 1
+    assert "unprepare" not in fake.calls
+    for header in fake.headers:
+        header.dwFlags |= tts_local.WHDR_DONE
+    thread.join(1.0)
+    assert thread.is_alive() is False
+    assert results == [True]
+    assert fake.calls.count("unprepare") >= 1
+    assert player.active_buffers == 0
+    player.close()
+
+
+def test_winmm_abort_waits_for_done_before_unprepare() -> None:
+    class SlowDoneResetWaveOut(FakeWaveOut):
+        def __init__(self) -> None:
+            super().__init__()
+            self.done_set_at: float | None = None
+            self.unprepare_at: float | None = None
+
+        def waveOutReset(self, handle: int) -> int:
+            self.calls.append("reset")
+            return 0
+
+        def waveOutUnprepareHeader(
+            self, handle: int, header_ptr: Any, size: int
+        ) -> int:
+            self.unprepare_at = time.monotonic()
+            return super().waveOutUnprepareHeader(handle, header_ptr, size)
+
+    fake = SlowDoneResetWaveOut()
+    player = tts_local.WinMMWaveOutPlayer(
+        fake, sample_rate=24000, volume=100, chunk_ms=100
+    )
+    player.enqueue(b"\x01\x00" * 10, sample_rate=24000)
+    assert player.active_buffers == 1
+
+    def mark_done() -> None:
+        time.sleep(0.025)
+        for header in fake.headers:
+            header.dwFlags |= tts_local.WHDR_DONE
+        fake.done_set_at = time.monotonic()
+
+    marker = threading.Thread(target=mark_done, daemon=True)
+    marker.start()
+    started = time.monotonic()
+    player.abort()
+    elapsed = time.monotonic() - started
+    marker.join(1.0)
+    assert fake.done_set_at is not None
+    assert fake.unprepare_at is not None
+    assert fake.unprepare_at >= fake.done_set_at - 0.002
+    assert elapsed >= 0.015
+    assert fake.calls.index("reset") < fake.calls.index("unprepare")
+    assert player.active_buffers == 0
+    player.close()
 
 
 # ---------------------------------------------------------------------------

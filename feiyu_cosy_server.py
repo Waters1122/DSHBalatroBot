@@ -229,7 +229,8 @@ class StreamingWSOLA:
             lo = hi = max(0, min(target, len(padded) - self.N))
         cands = np.lib.stride_tricks.sliding_window_view(padded[lo:hi + self.Hs], self.Hs)
         t_norm = float(np.dot(template, template))
-        if t_norm <= 1e-12 or cands.size == 0:
+        # 近静音模板不做相关匹配，避免尾窗被量化噪声/残响随机牵引。
+        if t_norm <= 1e-9 or cands.size == 0:
             return lo
         dots = cands @ template
         c_norm = np.einsum("ij,ij->i", cands, cands) + 1e-12
@@ -263,6 +264,8 @@ class StreamingWSOLA:
             frame = work[start:start + self.N]
             if frame.size < self.N:
                 frame = np.concatenate([frame, np.zeros(self.N - frame.size, dtype=np.float32)])
+            if not np.all(np.isfinite(frame)):
+                frame = np.nan_to_num(frame, nan=0.0, posinf=1.0, neginf=-1.0)
             out_start = k * self.Hs
             rel_start = out_start - self.out_base
             if rel_start < 0:
@@ -277,7 +280,11 @@ class StreamingWSOLA:
     def _take_finalized(self, final: bool) -> Any:
         np = self.np
         if final:
-            emit_to = min(self.out_base + self.out.size, self.final_target)
+            max_end = self.out_base + self.out.size
+            self.final_target = max(
+                self.out_base, min(self.final_target, max_end)
+            )
+            emit_to = self.final_target
         else:
             emit_to = self.next_frame * self.Hs
         n = emit_to - self.out_base
@@ -285,9 +292,12 @@ class StreamingWSOLA:
             return np.zeros(0, dtype=np.float32)
         emitted = self.out[:n].copy()
         if final and self.final_target > 0 and self.emitted_total + emitted.size >= self.final_target:
-            fade = min(240, emitted.size)
+            # 20ms 半余弦柔和淡出，保证最后一个样本为 0，避免截止爆音/高频尖刺。
+            fade = min(480, emitted.size)
             if fade > 1:
-                emitted[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+                phase = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                emitted[-fade:] *= 0.5 + 0.5 * np.cos(np.pi * phase)
+                emitted[-1] = 0.0
         self.out = self.out[n:].copy()
         self.out_base = emit_to
         self.emitted_total += emitted.size
@@ -309,6 +319,10 @@ class StreamingWSOLA:
             return self.np.zeros(0, dtype=self.np.float32)
         self.final_target = int(round(self.in_total / self.speed)) if self.in_total > 0 else 0
         self._process(True)
+        self.final_target = max(
+            self.out_base,
+            min(self.final_target, self.out_base + self.out.size),
+        )
         return self._take_finalized(True)
 
 

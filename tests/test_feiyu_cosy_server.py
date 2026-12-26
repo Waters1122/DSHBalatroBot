@@ -178,6 +178,39 @@ def test_wsola_empty_and_invalid() -> None:
         server.StreamingWSOLA(0.0)
 
 
+def test_wsola_finish_tail_safe_fade_and_short_input() -> None:
+    for length in (300, 2048, 24000):
+        source = (
+            0.25
+            * np.sin(2.0 * np.pi * 220.0 * np.arange(length) / 24000.0)
+        ).astype(np.float32)
+        wsola = server.StreamingWSOLA(1.1)
+        emitted: list[np.ndarray] = []
+        for offset in range(0, source.size, 240):
+            chunk = wsola.feed(source[offset : offset + 240])
+            if chunk.size:
+                emitted.append(chunk)
+        tail = wsola.finish()
+        if tail.size:
+            emitted.append(tail)
+        result = np.concatenate(emitted)
+        assert result.size == int(round(length / 1.1))
+        assert np.all(np.isfinite(result))
+        assert float(np.max(np.abs(result))) <= 1.0
+        # 柔和淡出后末尾必须归零，不残留未归一化尾窗。
+        assert abs(float(result[-1])) <= 1e-6
+        assert wsola.finish().size == 0
+
+    # NaN/Inf 输入不得污染尾窗输出。
+    dirty = np.zeros(4096, dtype=np.float32)
+    dirty[100:110] = np.nan
+    dirty[200:210] = np.inf
+    wsola = server.StreamingWSOLA(1.1)
+    pieces = [wsola.feed(dirty), wsola.finish()]
+    result = np.concatenate([piece for piece in pieces if piece.size])
+    assert np.all(np.isfinite(result))
+
+
 def test_server_state_loading_preemption_cancel_and_idle() -> None:
     gate = threading.Event()
     settings = server.ServerSettings(
