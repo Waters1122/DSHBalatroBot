@@ -440,7 +440,6 @@ _TERM_TRANSLATIONS: dict[str, str] = {
     "Endless": "无尽",
     "Reroll": "刷新",
     "Negative": "负片",
-    "Boss": "首领",
     "Ante": "底注",
     "Blind": "盲注",
     "Joker": "小丑",
@@ -492,7 +491,11 @@ _WHITESPACE_RE = re.compile(r"\s+")
 
 
 def normalize_balatro_speech(text: str) -> str:
-    """把思路转成更适合中文 TTS 朗读的文本（不用于界面显示）。"""
+    """把思路转成更适合中文 TTS 朗读的文本（不用于界面显示）。
+
+    保留 Boss、DNA、J/Q/K/A 等游戏常用英文与阿拉伯数字原样，交给
+    wetext/CosyVoice 自然朗读；只转换小丑牌符号与易被读错的术语。
+    """
 
     if not isinstance(text, str):
         return ""

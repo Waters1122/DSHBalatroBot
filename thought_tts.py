@@ -3,8 +3,9 @@
 采用双守护线程流水线：合成线程负责分句/整句合成，播放线程负责 WinMM waveOut
 （本地 PCM 流式）或 WinMM MCI（云端 MP3）。默认 ``auto`` 路由：
 ``cosyvoice → feiyu_http → fish → sapi``。旧 ONNX 仅在显式
-``BALATRO_TTS_ENGINE=onnx`` 时兼容保留。默认新思路立即打断旧句
-（``BALATRO_TTS_INTERRUPT=1``），设为 ``0`` 时当前句播完并预合成最新待播句。
+``BALATRO_TTS_ENGINE=onnx`` 时兼容保留。默认同步A：当前整句播完后再挑最新
+待播句（``BALATRO_TTS_INTERRUPT=0``）；单槽流式后端在当前句完整播完前不会
+预合成/发起下一句 ``POST /stream``。设为 ``1`` 时新思路立即打断旧句。
 所有网络/播放异常只写 stderr，不会向悬浮窗主线程抛出。
 """
 
@@ -67,8 +68,8 @@ DEFAULT_EDGE_PITCH = "+10Hz"
 DEFAULT_EDGE_BYPASS_PROXY = True
 DEFAULT_EDGE_TIMEOUT = 8.0
 EDGE_TTS_HOST = "speech.platform.bing.com"
-DEFAULT_TTS_VOLUME = 80
-DEFAULT_TTS_INTERRUPT = True
+DEFAULT_TTS_VOLUME = 20
+DEFAULT_TTS_INTERRUPT = False
 DEFAULT_TTS_ENGINE = "auto"
 DEFAULT_LOCAL_SPEED = 1.15
 DEFAULT_FEIYU_VOICE = "feiyu"
@@ -849,7 +850,7 @@ class ThoughtTTS:
         return jobs
 
     def speak(self, text: Any, token: Any = None) -> None:
-        """提交最新语音；默认新思路立即打断旧句，只保留最新待播。"""
+        """提交最新语音；默认同步A先播完当前句再取最新待播，同步B立即打断。"""
 
         cleaned = clean_thought(text)
         if not cleaned:
@@ -887,32 +888,49 @@ class ThoughtTTS:
                         self._append_finish(to_finish, existing, "superseded")
                 self._play_queue.clear()
             else:
-                # 非打断模式保护正在合成/播放的首句，但替换已经不再是最新的预合成项。
+                # 非打断模式：保护正在播放或正在作为当前句合成的那一句；
+                # 其余尚未开播的旧待播/预合成项一律被最新请求顶掉，绝不按 FIFO 播旧句。
+                protected_jobs: list[_TTSJob] = []
+                if self._playing_job is not None:
+                    protected_jobs.append(self._playing_job)
+                elif self._synth_job is not None:
+                    protected_jobs.append(self._synth_job)
+                if (
+                    self._current_play_job is not None
+                    and not any(
+                        self._current_play_job is existing
+                        for existing in protected_jobs
+                    )
+                ):
+                    protected_jobs.append(self._current_play_job)
                 pre_synth = self._synth_job
                 if (
                     pre_synth is not None
-                    and pre_synth is not self._playing_job
+                    and not any(
+                        pre_synth is existing for existing in protected_jobs
+                    )
                     and not pre_synth.started
-                    and self._playing_job is not None
                 ):
                     self._mark_cancelled_locked(pre_synth, "superseded")
                     self._remove_queued_for_job_locked(pre_synth)
                     self._append_finish(to_finish, pre_synth, "superseded")
-                if self._playing_job is not None:
-                    for item in list(self._play_queue):
-                        queued_job = getattr(item, "job", None)
-                        if (
-                            queued_job is not None
-                            and queued_job is not self._playing_job
-                            and not queued_job.started
-                        ):
-                            self._mark_cancelled_locked(
-                                queued_job, "superseded"
-                            )
-                            self._remove_queued_for_job_locked(queued_job)
-                            self._append_finish(
-                                to_finish, queued_job, "superseded"
-                            )
+                for item in list(self._play_queue):
+                    queued_job = getattr(item, "job", None)
+                    if (
+                        queued_job is not None
+                        and not any(
+                            queued_job is existing
+                            for existing in protected_jobs
+                        )
+                        and not queued_job.started
+                    ):
+                        self._mark_cancelled_locked(
+                            queued_job, "superseded"
+                        )
+                        self._remove_queued_for_job_locked(queued_job)
+                        self._append_finish(
+                            to_finish, queued_job, "superseded"
+                        )
             self._pending_job = job
             self._pending_text = cleaned
             self._pending_token = token
@@ -1067,6 +1085,37 @@ class ThoughtTTS:
         )
 
     # ------------------------------------------------------------------ 合成线程
+    def _uses_streaming_single_slot_backend(self) -> bool:
+        """当前路由是否为单槽流式后端（CosyVoice 等）。"""
+
+        if self._cosy_backend_injected is not None or self._cosy_backend is not None:
+            return True
+        if "cosyvoice" in self._engine_candidates:
+            return True
+        for backend in (
+            self._local_backend_injected,
+            self._local_backend,
+            self._feiyu_backend_injected,
+            self._feiyu_backend,
+            self._sapi_backend_injected,
+            self._sapi_backend,
+        ):
+            if backend is not None and callable(
+                getattr(backend, "synthesize_stream", None)
+            ):
+                return True
+        return False
+
+    def _has_stream_playback_locked(self) -> bool:
+        """调用方需持有 _condition；当前是否仍有流式句播放中或已排队待播。"""
+
+        if self._playing_job is not None or self._current_play_job is not None:
+            return True
+        return any(
+            isinstance(item, _StreamAudio) and not item.job.finished
+            for item in self._play_queue
+        )
+
     def _synth_runner(self) -> None:
         while True:
             job: _TTSJob | None = None
@@ -1079,22 +1128,37 @@ class ThoughtTTS:
                     return
                 if not self._enabled or self._pending_job is None:
                     continue
-                if not self.settings.interrupt and self._playing_job is not None:
-                    # 非打断模式：当前句播放期间，极短合并窗口让快速连续 speak 只留最新。
-                    deadline = time.monotonic() + PENDING_COALESCE_SECONDS
-                    while (
-                        not self._closing
-                        and self._enabled
-                        and self._pending_job is not None
-                    ):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        self._condition.wait(timeout=remaining)
-                    if self._closing:
-                        return
-                    if not self._enabled or self._pending_job is None:
-                        continue
+                if not self.settings.interrupt:
+                    if self._uses_streaming_single_slot_backend():
+                        # 同步A + 单槽流式：当前句完整播完前绝不发起下一句 /stream，
+                        # 避免服务端 preempt 截断当前句；等待期间 pending 可被最新请求替换。
+                        while (
+                            not self._closing
+                            and self._enabled
+                            and self._pending_job is not None
+                            and self._has_stream_playback_locked()
+                        ):
+                            self._condition.wait(timeout=0.05)
+                        if self._closing:
+                            return
+                        if not self._enabled or self._pending_job is None:
+                            continue
+                    elif self._playing_job is not None:
+                        # 非流式后端保留原有预合成：极短合并窗口让快速连续 speak 只留最新。
+                        deadline = time.monotonic() + PENDING_COALESCE_SECONDS
+                        while (
+                            not self._closing
+                            and self._enabled
+                            and self._pending_job is not None
+                        ):
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            self._condition.wait(timeout=remaining)
+                        if self._closing:
+                            return
+                        if not self._enabled or self._pending_job is None:
+                            continue
                 job = self._pending_job
                 self._pending_job = None
                 self._pending_text = None

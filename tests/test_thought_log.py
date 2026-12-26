@@ -685,7 +685,7 @@ def test_thought_overlay_qt_smoke(
         assert overlay._control_labels == {
             "pin": "置顶",
             "alpha": "透明",
-            "sync": "同步B",
+            "sync": "同步A",
             "mode": "展开",
             "voice": "静音",
             "volume_down": "音-",
@@ -1171,7 +1171,7 @@ def test_thought_overlay_qt_drag_supports_negative_and_right_monitor_coordinates
 class _TokenFakeTTS:
     """可控语音替身：不联网、不发声；记录 token 并由测试触发两回调。"""
 
-    def __init__(self, *, enabled: bool = True, volume: int = 80) -> None:
+    def __init__(self, *, enabled: bool = True, volume: int = 20) -> None:
         self.enabled = enabled
         self.volume = volume
         self.spoken: list[str] = []
@@ -1263,7 +1263,7 @@ def test_thought_overlay_qt_voice_only_speaks_new_records_and_button_mutes(
         overlay._show_controls()
         qt_app.processEvents()
         assert overlay._control_foreground("voice") == thought_overlay.CONTROL_ACTIVE
-        assert overlay._control_labels["voice"] == "语音80%"
+        assert overlay._control_labels["voice"] == "语音20%"
         _click_control(overlay, qt_app, "voice")
         assert tts.enabled is False
         assert tts.toggles == 1
@@ -1273,11 +1273,67 @@ def test_thought_overlay_qt_voice_only_speaks_new_records_and_button_mutes(
         assert tts.enabled is True
         assert tts.toggles == 2
         assert overlay._control_foreground("voice") == thought_overlay.CONTROL_ACTIVE
-        assert overlay._control_labels["voice"] == "语音80%"
+        assert overlay._control_labels["voice"] == "语音20%"
 
         overlay.close()
         assert tts.closed == 1
         assert tts.enabled is False
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_batch_new_records_speaks_only_latest(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    tts = _TokenFakeTTS(enabled=True)
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    try:
+        overlay.show()
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert tts.spoken == []
+
+        for index in range(1, 4):
+            assert thought_log.append_thought(
+                "play_cards",
+                f"同一批旧句{index}",
+                ante=2,
+                round_num=2,
+                path=path,
+            )
+        overlay._poll_log()
+        qt_app.processEvents()
+        # UI 历史全部保留，但同一轮询批次只把最新一条交给 TTS。
+        assert [
+            str(record.get("thought") or "") for record in overlay._records
+        ] == ["历史旧句", "同一批旧句1", "同一批旧句2", "同一批旧句3"]
+        assert tts.spoken == ["同一批旧句3"]
+        assert tts.tokens == [overlay._token_for_record(overlay._records[-1])]
+
+        overlay._expanded = True
+        for label in ("展开批A", "展开批B", "展开批C"):
+            assert thought_log.append_thought(
+                "play_cards", label, ante=2, round_num=3, path=path
+            )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert [
+            str(record.get("thought") or "") for record in overlay._records
+          ] == [
+            "历史旧句",
+            "同一批旧句1",
+            "同一批旧句2",
+            "同一批旧句3",
+            "展开批A",
+            "展开批B",
+            "展开批C",
+        ]
+        assert tts.spoken == ["同一批旧句3", "展开批C"]
     finally:
         if not overlay._closed:
             overlay.close()
@@ -2639,7 +2695,7 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
             "clear",
             "close",
         ]
-        assert overlay._control_labels["sync"] == "同步B"
+        assert overlay._control_labels["sync"] == "同步A"
         bar = overlay._control_bar_rect
         boxes = [overlay._control_boxes[key] for key in overlay._control_labels]
         assert bar.left() >= overlay.OUTER_MARGIN
@@ -2653,16 +2709,18 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
         )
         assert boxes[-1].right() <= overlay._width - overlay.OUTER_MARGIN
 
-        assert tts.settings.interrupt is True
-        overlay._invoke_control("sync")
         assert tts.settings.interrupt is False
-        assert overlay._interrupt_enabled() is False
-        assert overlay._control_labels["sync"] == "同步A"
+        assert tts.volume == 20
         assert overlay._control_foreground("sync") == thought_overlay.CONTROL_FG
         overlay._invoke_control("sync")
         assert tts.settings.interrupt is True
+        assert overlay._interrupt_enabled() is True
         assert overlay._control_labels["sync"] == "同步B"
         assert overlay._control_foreground("sync") == thought_overlay.CONTROL_ACTIVE
+        overlay._invoke_control("sync")
+        assert tts.settings.interrupt is False
+        assert overlay._control_labels["sync"] == "同步A"
+        assert overlay._control_foreground("sync") == thought_overlay.CONTROL_FG
 
         menu = overlay._build_context_menu()
         actions = [action for action in menu.actions() if not action.isSeparator()]
@@ -2670,16 +2728,17 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
         assert "开启语音" in texts
         assert "隐藏气泡" in texts
         assert "展开历史" in texts
-        assert any("同步模式" in text and "A" in text for text in texts)
+        assert any("同步模式" in text and "B" in text for text in texts)
         assert texts[-1] == "关闭悬浮窗"
         sync_action = next(action for action in actions if "同步模式" in action.text())
         sync_action.trigger()
         qt_app.processEvents()
-        assert tts.settings.interrupt is False
-        assert overlay._control_labels["sync"] == "同步A"
+        assert tts.settings.interrupt is True
+        assert overlay._control_labels["sync"] == "同步B"
         sync_action.trigger()
         qt_app.processEvents()
-        assert tts.settings.interrupt is True
+        assert tts.settings.interrupt is False
+        assert overlay._control_labels["sync"] == "同步A"
 
         hide_action = next(action for action in actions if action.text() == "隐藏气泡")
         hide_action.trigger()

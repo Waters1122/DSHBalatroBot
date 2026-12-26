@@ -122,7 +122,7 @@ def test_overlay_never_speaks_history_but_speaks_new_thought_with_cleaned_text(
 def test_load_settings_defaults_and_enabled_values() -> None:
     settings = thought_tts.load_settings({})
     assert settings.enabled is True
-    assert settings.volume == 80
+    assert settings.volume == 20
     assert settings.fish_api_key == ""
     assert settings.fish_model == "s3-pro-free"
     assert settings.fish_voice_id == "fe50cdf3040449298470d58ff0991e1d"
@@ -173,7 +173,7 @@ def test_load_settings_defaults_and_enabled_values() -> None:
 def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert thought_tts.load_settings({}).volume == 80
+    assert thought_tts.load_settings({}).volume == 20
     for raw, expected in (
         ("0", 0),
         ("1", 1),
@@ -183,8 +183,8 @@ def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
         ("999", 100),
         ("-1", 0),
         ("-999", 0),
-        ("", 80),
-        ("   ", 80),
+        ("", 20),
+        ("   ", 20),
     ):
         assert (
             thought_tts.load_settings({"BALATRO_TTS_VOLUME": raw}).volume
@@ -193,16 +193,25 @@ def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
     assert capsys.readouterr().err == ""
 
     invalid = thought_tts.load_settings({"BALATRO_TTS_VOLUME": "loud"})
-    assert invalid.volume == 80
+    assert invalid.volume == 20
     error = capsys.readouterr().err
     assert "BALATRO_TTS_VOLUME" in error
-    assert "默认值 80" in error
+    assert "默认值 20" in error
 
     assert thought_tts.load_settings({"BALATRO_TTS_VOLUME": "95"}).volume == 95
 
 
-def test_load_settings_interrupt_defaults_true_and_accepts_falsy_values() -> None:
-    assert thought_tts.load_settings({}).interrupt is True
+def test_default_tts_settings_are_sync_a_and_volume_20() -> None:
+    settings = thought_tts.TTSSettings()
+    assert settings.interrupt is False
+    assert settings.volume == 20
+    loaded = thought_tts.load_settings({})
+    assert loaded.interrupt is False
+    assert loaded.volume == 20
+
+
+def test_load_settings_interrupt_defaults_false_and_accepts_true_values() -> None:
+    assert thought_tts.load_settings({}).interrupt is False
     for value in ("1", "true", "TRUE", "yes", " on "):
         assert thought_tts.load_settings(
             {"BALATRO_TTS_INTERRUPT": value}

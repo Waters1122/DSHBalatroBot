@@ -1323,8 +1323,8 @@ class ThoughtOverlay(QWidget):
         latest_record, latest_token = items[-1]
         if self._expanded:
             if self._voice_enabled():
-                for record, token in items:
-                    self._speak_record(record, token)
+                # 同一轮询批次多条新记录只把最新一条交给 TTS，旧记录仅进入历史。
+                self._speak_record(latest_record, latest_token)
             else:
                 self._display_record = latest_record
                 self._active_token = latest_token
@@ -1339,11 +1339,10 @@ class ThoughtOverlay(QWidget):
             or self._display_record is None
             or self._active_token not in self._token_to_record
         )
-        for record, token in items:
-            self._speak_record(record, token)
+        self._speak_record(latest_record, latest_token)
         if bubble_empty and not self._typewriter_waiting:
             # 没有正在显示的旧句：先挂轻量等待提示，收到开播回调或兜底后再揭示。
-            wait_record, wait_token = items[0]
+            wait_record, wait_token = latest_record, latest_token
             self._clear_typewriter_state()
             self._active_token = wait_token
             self._display_record = wait_record

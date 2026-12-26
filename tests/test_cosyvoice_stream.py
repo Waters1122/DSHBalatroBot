@@ -617,7 +617,7 @@ def test_thought_tts_cosyvoice_streams_short_text_whole_and_logs(
         tts.speak("打Boss前先留红桃，别乱花钱。", token="short")
         _wait_until(lambda: ("short", "completed") in dones)
         assert backend.warmups >= 1
-        assert backend.texts == ["打首领前先留红桃，别乱花钱。"]
+        assert backend.texts == ["打Boss前先留红桃，别乱花钱。"]
         assert backend.closed_streams >= 1
         assert len(player.calls) == 1
         assert player.calls[0]["sample_rate"] == 24000
@@ -759,3 +759,135 @@ def test_cosy_backend_synthesize_stream_aligns_odd_http_chunks() -> None:
     assert all(len(chunk) > 0 and len(chunk) % 2 == 0 for chunk in chunks)
     # 跨 chunk 保留 1 字节并凑成完整的 int16 帧；流末尾孤立的奇数字节丢弃。
     assert b"".join(chunks) == b"\x01\x02\x03\x04"
+
+
+def test_sync_a_cosyvoice_waits_current_complete_then_speaks_latest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(tts_local, "cosyvoice_auto_available", lambda *a, **k: True)
+
+    class GatedStreamBackend:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+            self.stop_events: list[Any] = []
+            self.closed_streams = 0
+            self.warmups = 0
+
+        def warmup(self) -> None:
+            self.warmups += 1
+
+        def synthesize_stream(self, text: str, stop_event: Any = None):
+            self.texts.append(text)
+            self.stop_events.append(stop_event)
+            try:
+                yield b"\x01\x00" * 8
+                if stop_event is not None and stop_event.is_set():
+                    return
+                yield b"\x02\x00" * 8
+            finally:
+                self.closed_streams += 1
+
+        def close(self) -> None:
+            pass
+
+    class GatedStreamPlayer:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+            self.chunks: list[bytes] = []
+            self.aborted = 0
+            self.release_first = threading.Event()
+            self.first_chunk_seen = threading.Event()
+            self._chunk_count = 0
+
+        def set_volume(self, value: int) -> int:
+            return int(value)
+
+        def play_stream(
+            self,
+            pcm_iter: Any,
+            sample_rate: int | None = None,
+            stop_event: Any = None,
+        ) -> bool:
+            first_call = not self.calls
+            self.calls.append({"sample_rate": sample_rate, "stop_event": stop_event})
+            try:
+                for chunk in pcm_iter:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    self.chunks.append(bytes(chunk))
+                    self._chunk_count += 1
+                    if first_call and self._chunk_count == 1:
+                        self.first_chunk_seen.set()
+                        assert self.release_first.wait(5.0), "测试未释放首句"
+            finally:
+                closer = getattr(pcm_iter, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
+            return not (stop_event is not None and stop_event.is_set())
+
+        def abort(self) -> None:
+            self.aborted += 1
+
+        def close(self) -> None:
+            pass
+
+    backend = GatedStreamBackend()
+    player = GatedStreamPlayer()
+    starts: list[Any] = []
+    dones: list[tuple[Any, str]] = []
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(
+            enabled=True, engine="cosyvoice", interrupt=False
+        ),
+        cosy_backend=backend,
+        local_player=player,
+        on_playback_start=lambda token, text, duration: starts.append(token),
+        on_playback_done=lambda token, reason: dones.append((token, reason)),
+    )
+    try:
+        tts.speak("第一段完整说完再换最新话。", token="t1")
+        assert player.first_chunk_seen.wait(2.0)
+        assert starts == ["t1"]
+        tts.speak("过时的第二段。", token="t2")
+        tts.speak("过时的第三段。", token="t3")
+        tts.speak("最新第四段。", token="t4")
+        _wait_until(
+            lambda: ("t2", "superseded") in dones
+            and ("t3", "superseded") in dones
+        )
+        # 当前流式句未播完前，绝不允许提前发起 t4 的 /stream（也不得发 t2/t3）。
+        time.sleep(0.12)
+        assert backend.texts == ["第一段完整说完再换最新话。"]
+        assert player.calls and len(player.calls) == 1
+        assert player.aborted == 0
+        assert backend.stop_events[0].is_set() is False
+        assert ("t1", "completed") not in dones
+
+        player.release_first.set()
+        _wait_until(
+            lambda: ("t1", "completed") in dones
+            and ("t4", "completed") in dones,
+            timeout=5.0,
+        )
+        # t1 没有被抢占，t2/t3 被跳过，只合成并播放最新 t4。
+        assert backend.texts == [
+            "第一段完整说完再换最新话。",
+            "最新第四段。",
+        ]
+        assert starts == ["t1", "t4"]
+        assert player.aborted == 0
+        assert len(player.calls) == 2
+        assert backend.stop_events[0] is not backend.stop_events[1]
+        assert ("t1", "completed") in dones
+        assert ("t2", "superseded") in dones
+        assert ("t3", "superseded") in dones
+        assert ("t4", "completed") in dones
+        assert ("t1", "superseded") not in dones
+        assert ("t2", "completed") not in dones
+        assert ("t3", "completed") not in dones
+    finally:
+        player.release_first.set()
+        tts.close()

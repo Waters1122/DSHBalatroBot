@@ -110,7 +110,7 @@ def test_normalize_balatro_speech_symbols_and_terms() -> None:
         tts_local.normalize_balatro_speech(
             "X3.5 x3 ×3 +20 -1 $15，打Boss进Ante 8。"
         )
-        == "乘3.5 乘3 乘3 加20 减1 15块，打首领进底注 8。"
+        == "乘3.5 乘3 乘3 加20 减1 15块，打Boss进底注 8。"
     )
     terms = {
         "Small Blind": "小盲",
@@ -154,7 +154,14 @@ def test_normalize_balatro_speech_symbols_and_terms() -> None:
     # 大小写不敏感、中文紧邻英文按 ASCII 词边界替换；不误伤包含词。
     assert (
         tts_local.normalize_balatro_speech("打boss, joker! Bossy Jokers")
-        == "打首领, 小丑! Bossy Jokers"
+        == "打boss, 小丑! Bossy Jokers"
+    )
+    # Boss、阿拉伯数字、DNA 与 J/Q/K/A 原样保留；仅转换小丑牌符号。
+    assert (
+        tts_local.normalize_balatro_speech(
+            "Boss 300分，10和4，25块，底注8，DNA 与 J/Q/K/A 留着，$5 买 X3，+10，-2。"
+        )
+        == "Boss 300分，10和4，25块，底注8，DNA 与 J/Q/K/A 留着，5块 买 乘3，加10，减2。"
     )
     # 纯中文/数字/小数与多余空白。
     assert (
@@ -938,7 +945,7 @@ def test_local_streaming_first_clause_starts_before_later_clauses_finish(
     try:
         tts.speak("先打Boss这张牌，留红桃听同花。", token="first")
         assert started.wait(2.0), "首分句没有立即触发开声回调"
-        assert backend.calls[0] == "先打首领这张牌，"
+        assert backend.calls[0] == "先打Boss这张牌，"
         assert second_started.wait(2.0)
         # 第二分句仍卡在合成中，但 on_playback_start 已经触发。
         assert starts and starts[0][0] == "first"
@@ -947,7 +954,7 @@ def test_local_streaming_first_clause_starts_before_later_clauses_finish(
         assert done == []
         release_second.set()
         _wait_until(lambda: ("first", "completed") in done)
-        assert player.enqueued[0][0] == "PCM:先打首领这张牌，".encode("utf-8")
+        assert player.enqueued[0][0] == "PCM:先打Boss这张牌，".encode("utf-8")
         assert player.enqueued[1][0] == "PCM:留红桃听同花。".encode("utf-8")
         assert all(sr == 44100 for _, sr in player.enqueued)
         err = capsys.readouterr().err
@@ -1048,6 +1055,52 @@ def test_non_interrupt_pre_synthesizes_next_sentence_seamlessly() -> None:
         )
         player.finish_one()
         _wait_until(lambda: ("t2", "completed") in done_events)
+    finally:
+        tts.close()
+
+
+def test_non_interrupt_speak_supersedes_queued_presynth_when_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        thought_tts.ThoughtTTS, "_ensure_threads_locked", lambda self: None
+    )
+    done: list[tuple[Any, str]] = []
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(
+            enabled=True, engine="edge", fish_api_key="", interrupt=False
+        ),
+        on_playback_done=lambda token, reason: done.append((token, reason)),
+    )
+    try:
+        stale = thought_tts._TTSJob(
+            seq=1,
+            stop_seq=tts._stop_seq,
+            token="stale",
+            display_text="旧的预合成句",
+            speak_time=time.monotonic(),
+            chars=6,
+        )
+        with tts._condition:
+            tts._request_seq = 1
+            tts._play_queue.append(
+                thought_tts._PcmSegment(
+                    job=stale,
+                    index=0,
+                    pcm=b"OLD",
+                    sample_rate=44100,
+                    duration_ms=100.0,
+                )
+            )
+            assert tts._playing_job is None
+            assert tts._synth_job is None
+        tts.speak("最新一句", token="latest")
+        assert stale.cancel_reason == "superseded"
+        assert ("stale", "superseded") in done
+        assert list(tts._play_queue) == []
+        with tts._condition:
+            assert tts._pending_job is not None
+            assert tts._pending_job.token == "latest"
     finally:
         tts.close()
 
@@ -1200,10 +1253,10 @@ def test_public_interrupt_api_roundtrip() -> None:
         )
     )
     try:
-        assert tts.is_interrupt_on_new() is True
-        assert tts.set_interrupt_on_new(False) is False
         assert tts.is_interrupt_on_new() is False
         assert tts.set_interrupt_on_new(True) is True
+        assert tts.is_interrupt_on_new() is True
+        assert tts.set_interrupt_on_new(False) is False
     finally:
         tts.close()
 
@@ -1211,7 +1264,8 @@ def test_public_interrupt_api_roundtrip() -> None:
 def test_load_settings_engine_local_and_feiyu_env() -> None:
     defaults = thought_tts.load_settings({})
     assert defaults.engine == "auto"
-    assert defaults.interrupt is True
+    assert defaults.interrupt is False
+    assert defaults.volume == 20
     assert defaults.local_threads is None
     assert defaults.local_speed == pytest.approx(1.15)
     assert defaults.model_dir == ""
