@@ -1,5 +1,6 @@
 # Virtual environment
 .venv/
+feiyu_cosyvoice/
 
 # Python caches and build output
 __pycache__/

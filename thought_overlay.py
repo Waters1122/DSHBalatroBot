@@ -5,7 +5,7 @@
 一句思路；悬停出现控制条，可向上展开最近 50 条的平滑滚轮历史。窗口支持
 Windows 虚拟桌面的任意副屏（包括负坐标与不同 DPI 的逻辑像素），并始终以
 小鲸鱼底部为锚点向上撑开。启动时抢占 ``Local\\BalatroBotThoughtOverlay``
-互斥量保证单实例；每 250ms 增量读取 thought_log 的 JSONL，不修改日志文件。
+互斥量保证单实例；每 50ms 增量读取 thought_log 的 JSONL，不修改日志文件。
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ from thought_log import (
     thought_log_path,
 )
 from thought_tts import (
+    DEFAULT_TTS_INTERRUPT,
     DEFAULT_TTS_VOLUME,
     MAX_TTS_VOLUME,
     MIN_TTS_VOLUME,
@@ -101,7 +102,7 @@ MASCOT_CLICK_DELAY_MS = 400
 RANGE_LINE = "#e2e8f8"
 
 DEFAULT_TYPEWRITER_MS = 65
-TYPEWRITER_FALLBACK_MS = 2000
+TYPEWRITER_FALLBACK_MS = 600
 TYPEWRITER_WAIT_TEXT = "……"
 TYPEWRITER_PAUSE_FACTOR = 2.2
 TYPEWRITER_PAUSE_CAP_MS = 260.0
@@ -556,7 +557,7 @@ class ThoughtOverlay(QWidget):
     tts_playback_done = Signal(object, str)
     closed = Signal()
 
-    POLL_MS = 250
+    POLL_MS = 50
     WIDTH = 420
     HEIGHT = 160
     MIN_WIDTH = 300
@@ -625,7 +626,10 @@ class ThoughtOverlay(QWidget):
         self.log_path = Path(log_path)
         self.tail = LogTail(self.log_path)
         self._tts = tts if tts is not None else ThoughtTTS()
-        self._sync_interrupt_fallback = False
+        tts_settings = getattr(self._tts, "settings", None)
+        self._sync_interrupt_fallback = bool(
+            getattr(tts_settings, "interrupt", DEFAULT_TTS_INTERRUPT)
+        )
         self.typewriter_ms = typewriter_ms_from_env()
         self._mascot_target_size = (
             int(mascot_size)
@@ -2250,9 +2254,23 @@ class ThoughtOverlay(QWidget):
             painter.end()
 
     # ------------------------------------------------------------------ 日志轮询
+    def _start_tts_warmup(self) -> None:
+        warmup = getattr(self._tts, "warmup", None)
+        if not callable(warmup):
+            return
+        try:
+            warmup()
+        except Exception as exc:  # noqa: BLE001 - 预热失败不影响界面
+            print(
+                f"[thought_overlay] 语音预热失败：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def start(self) -> None:
         if self._closed:
             return
+        self._start_tts_warmup()
         self._poll_log()
         self._poll_timer.start(self.POLL_MS)
 
@@ -2396,13 +2414,17 @@ class ThoughtOverlay(QWidget):
             return
         new_value = not self._interrupt_enabled()
         try:
-            settings = getattr(self._tts, "settings", None)
-            if settings is not None and hasattr(settings, "interrupt"):
-                self._tts.settings = dataclass_replace(
-                    settings, interrupt=new_value
-                )
+            setter = getattr(self._tts, "set_interrupt_on_new", None)
+            if callable(setter):
+                setter(new_value)
+                self._sync_interrupt_fallback = bool(new_value)
             else:
-                self._sync_interrupt_fallback = new_value
+                settings = getattr(self._tts, "settings", None)
+                if settings is not None and hasattr(settings, "interrupt"):
+                    self._tts.settings = dataclass_replace(
+                        settings, interrupt=new_value
+                    )
+                self._sync_interrupt_fallback = bool(new_value)
         except Exception as exc:  # noqa: BLE001
             print(
                 f"[thought_overlay] 切换同步模式失败：{exc}",

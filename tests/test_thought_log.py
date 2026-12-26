@@ -59,7 +59,9 @@ def _solid_png(width: int, height: int, rgba: tuple[int, int, int, int]) -> byte
 
 
 @pytest.fixture
-def overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def overlay_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Any:
     """重置一次性开关与相关环境变量。
 
     pytest 会在每个测试阶段重新写入 PYTEST_CURRENT_TEST，因此需要验证真实自动拉起
@@ -67,8 +69,17 @@ def overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     monkeypatch.setattr(thought_log, "_auto_overlay_attempted", False)
+    monkeypatch.setattr(thought_log, "_OVERLAY_LOG_HANDLES", [])
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     monkeypatch.delenv("MOCK_MODE", raising=False)
     monkeypatch.delenv("BALATRO_AUTO_OVERLAY", raising=False)
+    yield
+    for handle in thought_log._OVERLAY_LOG_HANDLES:
+        try:
+            handle.close()
+        except Exception:
+            pass
+    thought_log._OVERLAY_LOG_HANDLES.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -249,7 +260,12 @@ def test_ensure_overlay_running_launches_detached_once(
     assert kwargs["cwd"] == str(PROJECT_ROOT)
     assert kwargs["stdin"] is subprocess.DEVNULL
     assert kwargs["stdout"] is subprocess.DEVNULL
-    assert kwargs["stderr"] is subprocess.DEVNULL
+    stderr_handle = kwargs["stderr"]
+    assert stderr_handle is not subprocess.DEVNULL
+    assert Path(stderr_handle.name) == thought_log.overlay_log_path()
+    stderr_handle.write(b"overlay stderr probe\n")
+    stderr_handle.flush()
+    assert b"overlay stderr probe" in thought_log.overlay_log_path().read_bytes()
     assert kwargs["close_fds"] is True
     expected_flags = (
         getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
@@ -411,6 +427,56 @@ def test_ensure_overlay_running_spawn_failure_only_logs_stderr(
     assert "CreateProcess denied" in captured.err
     assert thought_log.ensure_overlay_running() is False
     assert calls == 1
+
+
+def test_ensure_overlay_running_truncates_large_overlay_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlay_env: None
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    log_path = thought_log.overlay_log_path()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_bytes(b"x" * (thought_log.OVERLAY_LOG_MAX_BYTES + 1))
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: captured.append(dict(kwargs)) or object(),
+    )
+    assert thought_log.ensure_overlay_running() is True
+    assert len(captured) == 1
+    handle = captured[0]["stderr"]
+    assert handle is not subprocess.DEVNULL
+    handle.flush()
+    assert log_path.stat().st_size == 0
+
+
+def test_ensure_overlay_running_falls_back_to_devnull_if_log_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, overlay_env: None
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setattr(
+        thought_log,
+        "overlay_log_path",
+        lambda: blocker / "thought_overlay.log",
+    )
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: captured.append(dict(kwargs)) or object(),
+    )
+    assert thought_log.ensure_overlay_running() is True
+    assert captured[0]["stderr"] is subprocess.DEVNULL
 
 
 def test_format_thought_and_action_labels() -> None:
@@ -614,7 +680,7 @@ def test_thought_overlay_qt_smoke(
         assert overlay._control_labels == {
             "pin": "置顶",
             "alpha": "透明",
-            "sync": "同步A",
+            "sync": "同步B",
             "mode": "展开",
             "voice": "静音",
             "volume_down": "音-",
@@ -1108,8 +1174,12 @@ class _TokenFakeTTS:
         self.toggles = 0
         self.volume_adjustments: list[int] = []
         self.closed = 0
+        self.warmup_calls = 0
         self.on_playback_start: Any = None
         self.on_playback_done: Any = None
+
+    def warmup(self) -> None:
+        self.warmup_calls += 1
 
     def speak(self, text: str, token: Any = None) -> None:
         self.spoken.append(text)
@@ -1134,6 +1204,23 @@ class _TokenFakeTTS:
     def close(self) -> None:
         self.closed += 1
         self.enabled = False
+
+
+def test_overlay_start_warmups_tts_and_low_latency_constants(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    tts = _TokenFakeTTS()
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app, tmp_path / "live_thoughts.jsonl", tts=tts
+    )
+    try:
+        assert overlay.POLL_MS == 50
+        assert overlay.TYPEWRITER_FALLBACK_MS == 600
+        overlay.start()
+        assert tts.warmup_calls == 1
+    finally:
+        if not overlay._closed:
+            overlay.close()
 
 
 def test_thought_overlay_qt_voice_only_speaks_new_records_and_button_mutes(
@@ -1692,7 +1779,8 @@ def test_typewriter_waiting_placeholder_fallback_reveals_latest(
     )
     tts = _TokenFakeTTS(enabled=True)
     overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
-    assert overlay.TYPEWRITER_FALLBACK_MS == 2000
+    assert overlay.TYPEWRITER_FALLBACK_MS == 600
+    assert overlay.POLL_MS == 50
     overlay.TYPEWRITER_FALLBACK_MS = 90
     try:
         overlay.show()
@@ -2546,7 +2634,7 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
             "clear",
             "close",
         ]
-        assert overlay._control_labels["sync"] == "同步A"
+        assert overlay._control_labels["sync"] == "同步B"
         bar = overlay._control_bar_rect
         boxes = [overlay._control_boxes[key] for key in overlay._control_labels]
         assert bar.left() >= overlay.OUTER_MARGIN
@@ -2560,16 +2648,16 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
         )
         assert boxes[-1].right() <= overlay._width - overlay.OUTER_MARGIN
 
-        assert tts.settings.interrupt is False
-        overlay._invoke_control("sync")
         assert tts.settings.interrupt is True
-        assert overlay._interrupt_enabled() is True
-        assert overlay._control_labels["sync"] == "同步B"
-        assert overlay._control_foreground("sync") == thought_overlay.CONTROL_ACTIVE
         overlay._invoke_control("sync")
         assert tts.settings.interrupt is False
+        assert overlay._interrupt_enabled() is False
         assert overlay._control_labels["sync"] == "同步A"
         assert overlay._control_foreground("sync") == thought_overlay.CONTROL_FG
+        overlay._invoke_control("sync")
+        assert tts.settings.interrupt is True
+        assert overlay._control_labels["sync"] == "同步B"
+        assert overlay._control_foreground("sync") == thought_overlay.CONTROL_ACTIVE
 
         menu = overlay._build_context_menu()
         actions = [action for action in menu.actions() if not action.isSeparator()]
@@ -2577,16 +2665,16 @@ def test_whale_controls_fit_sync_toggle_and_context_menu(
         assert "开启语音" in texts
         assert "隐藏气泡" in texts
         assert "展开历史" in texts
-        assert any("同步模式" in text and "B" in text for text in texts)
+        assert any("同步模式" in text and "A" in text for text in texts)
         assert texts[-1] == "关闭悬浮窗"
         sync_action = next(action for action in actions if "同步模式" in action.text())
         sync_action.trigger()
         qt_app.processEvents()
-        assert tts.settings.interrupt is True
-        assert overlay._control_labels["sync"] == "同步B"
+        assert tts.settings.interrupt is False
+        assert overlay._control_labels["sync"] == "同步A"
         sync_action.trigger()
         qt_app.processEvents()
-        assert tts.settings.interrupt is False
+        assert tts.settings.interrupt is True
 
         hide_action = next(action for action in actions if action.text() == "隐藏气泡")
         hide_action.trigger()

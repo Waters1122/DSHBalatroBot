@@ -22,9 +22,12 @@ OVERLAY_SCRIPT = PROJECT_ROOT / "thought_overlay.py"
 OVERLAY_MUTEX_NAME = r"Local\BalatroBotThoughtOverlay"
 AUTO_OVERLAY_ENV = "BALATRO_AUTO_OVERLAY"
 THOUGHT_LOG_ENV = "BALATRO_THOUGHT_LOG_PATH"
+OVERLAY_LOG_FILENAME = "thought_overlay.log"
+OVERLAY_LOG_MAX_BYTES = 512 * 1024
 
 _WRITE_LOCK = threading.Lock()
 _AUTO_OVERLAY_LOCK = threading.Lock()
+_OVERLAY_LOG_HANDLES: list[Any] = []
 _auto_overlay_attempted = False
 
 
@@ -39,6 +42,43 @@ def thought_log_path(path: str | os.PathLike[str] | None = None) -> Path:
     if candidate.is_absolute():
         return candidate
     return PROJECT_ROOT / candidate
+
+
+def overlay_log_path() -> Path:
+    """悬浮窗自动拉起时的 stderr 日志路径。"""
+
+    raw = os.environ.get("LOCALAPPDATA", "").strip()
+    if raw:
+        base = Path(raw) / "BalatroBot"
+    elif os.name == "nt":
+        base = Path.home() / "AppData" / "Local" / "BalatroBot"
+    else:
+        base = Path.home() / ".local" / "share" / "BalatroBot"
+    return base / OVERLAY_LOG_FILENAME
+
+
+def _open_overlay_stderr() -> Any:
+    """打开（必要时截断）悬浮窗 stderr 日志，失败回退 DEVNULL。"""
+
+    target = overlay_log_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists() and target.stat().st_size > OVERLAY_LOG_MAX_BYTES:
+            with target.open("wb"):
+                pass
+        handle = target.open("ab")
+        _OVERLAY_LOG_HANDLES.append(handle)
+        return handle
+    except Exception as exc:  # noqa: BLE001 - 打不开日志时回退 DEVNULL
+        try:
+            print(
+                f"[thought_log] 无法打开悬浮窗日志 {target}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
+        return subprocess.DEVNULL
 
 
 def append_thought(
@@ -209,7 +249,7 @@ def ensure_overlay_running(
                 "cwd": str(PROJECT_ROOT),
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
-                "stderr": subprocess.DEVNULL,
+                "stderr": _open_overlay_stderr(),
                 "close_fds": True,
             }
             if os.name == "nt":

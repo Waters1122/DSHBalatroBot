@@ -81,7 +81,7 @@ def test_overlay_never_speaks_history_but_speaks_new_thought_with_cleaned_text(
         "select_blind", "历史旧句", ante=1, round_num=1, path=log_path
     )
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""),
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", engine="edge"),
         temp_dir=tmp_path,
     )
 
@@ -201,8 +201,8 @@ def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
     assert thought_tts.load_settings({"BALATRO_TTS_VOLUME": "95"}).volume == 95
 
 
-def test_load_settings_interrupt_defaults_false_and_accepts_truthy_values() -> None:
-    assert thought_tts.load_settings({}).interrupt is False
+def test_load_settings_interrupt_defaults_true_and_accepts_falsy_values() -> None:
+    assert thought_tts.load_settings({}).interrupt is True
     for value in ("1", "true", "TRUE", "yes", " on "):
         assert thought_tts.load_settings(
             {"BALATRO_TTS_INTERRUPT": value}
@@ -344,7 +344,9 @@ def test_synthesize_edge_bypasses_proxy_only_during_synthesis_and_restores_env(
 
 def test_volume_api_clamps_and_is_thread_safe() -> None:
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=False, fish_api_key="", volume=250)
+        thought_tts.TTSSettings(
+            enabled=False, fish_api_key="", volume=250, engine="edge"
+        )
     )
     try:
         assert tts.volume == 100
@@ -414,6 +416,7 @@ def test_no_fish_key_uses_edge_tts_with_defaults(
             edge_voice=settings.edge_voice,
             edge_rate=settings.edge_rate,
             edge_pitch=settings.edge_pitch,
+            engine="edge",
         ),
         temp_dir=tmp_path,
     )
@@ -523,7 +526,7 @@ def test_fish_failure_falls_back_to_edge_tts(
     )
     edge_calls = _install_fake_edge(monkeypatch, audio=b"ID3-EDGE-FALLBACK")
     settings = thought_tts.TTSSettings(
-        enabled=True, fish_api_key="free-key"
+        enabled=True, fish_api_key="free-key", engine="fish"
     )
     tts = thought_tts.ThoughtTTS(settings, temp_dir=tmp_path)
     tts._request_seq = 1  # 模拟语音线程处理当前请求；静音时不会回退。
@@ -571,7 +574,7 @@ def test_latest_speech_overwrites_stale_pending(
 
     monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
     settings = thought_tts.TTSSettings(
-        enabled=True, fish_api_key="", interrupt=True
+        enabled=True, fish_api_key="", interrupt=True, engine="edge"
     )
     tts = thought_tts.ThoughtTTS(settings, temp_dir=tmp_path)
 
@@ -692,7 +695,10 @@ def test_playback_default_finishes_current_sentence_then_speaks_latest_pending(
 
     monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""), temp_dir=tmp_path
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", interrupt=False, engine="edge"
+        ),
+        temp_dir=tmp_path,
     )
     assert tts.settings.interrupt is False
     try:
@@ -753,7 +759,7 @@ def test_interrupt_true_stops_current_playback_when_new_sentence_arrives(
     monkeypatch.setattr(thought_tts.ThoughtTTS, "_play_file", recording_play_file)
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(
-            enabled=True, fish_api_key="", interrupt=True
+            enabled=True, fish_api_key="", interrupt=True, engine="edge"
         ),
         temp_dir=tmp_path,
     )
@@ -794,7 +800,9 @@ def test_default_mode_does_not_discard_sentence_being_synthesized(
 
     monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key="", interrupt=False),
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", interrupt=False, engine="edge"
+        ),
         temp_dir=tmp_path,
         on_playback_done=lambda token, reason: done_events.append(
             (token, reason)
@@ -872,7 +880,11 @@ def test_edge_timeout_aborts_hung_synthesis_and_continues_with_next_sentence(
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(
-            enabled=True, fish_api_key="", edge_timeout=0.08
+            enabled=True,
+            fish_api_key="",
+            edge_timeout=0.08,
+            interrupt=False,
+            engine="edge",
         ),
         temp_dir=tmp_path,
         on_playback_done=lambda token, reason: done_events.append(
@@ -912,7 +924,9 @@ def test_playback_callbacks_deliver_token_start_and_completed_done(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     events: list[tuple[Any, ...]] = []
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", volume=80, engine="edge"
+        ),
         temp_dir=tmp_path,
         on_playback_start=lambda token, text, duration_ms: events.append(
             ("start", token, text, duration_ms)
@@ -942,7 +956,9 @@ def test_mci_volume_is_applied_before_play_and_updated_mid_playback(
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", volume=80, engine="edge"
+        ),
         temp_dir=tmp_path,
     )
     try:
@@ -1014,7 +1030,9 @@ def test_setaudio_failure_is_logged_and_does_not_block_playback(
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", volume=80, engine="edge"
+        ),
         temp_dir=tmp_path,
     )
     try:
@@ -1050,7 +1068,9 @@ def test_playback_start_callback_reports_duration_after_play(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     observed: list[tuple[Any, str, int | None, list[str]]] = []
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", volume=80, engine="edge"
+        ),
         temp_dir=tmp_path,
     )
 
@@ -1109,7 +1129,7 @@ def test_duration_query_failure_reports_none_and_does_not_block_playback(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     observed: list[tuple[Any, str, int | None]] = []
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""),
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", engine="edge"),
         temp_dir=tmp_path,
         on_playback_start=lambda token, text, duration_ms: observed.append(
             (token, text, duration_ms)
@@ -1150,7 +1170,7 @@ def test_playback_callback_exception_is_logged_without_stopping_playback(
         raise RuntimeError("回调故障")
 
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""),
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", engine="edge"),
         temp_dir=tmp_path,
         on_playback_start=broken_callback,
     )
@@ -1177,7 +1197,12 @@ def test_mute_stops_current_playback_and_cleans_temp_file(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     done_events: list[tuple[Any, str]] = []
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""),
+        thought_tts.TTSSettings(
+            enabled=True,
+            fish_api_key="",
+            interrupt=False,
+            engine="edge",
+        ),
         temp_dir=tmp_path,
         on_playback_done=lambda token, reason: done_events.append(
             (token, reason)
@@ -1218,7 +1243,7 @@ def test_close_interrupts_playback_and_joins_worker(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     done_events: list[tuple[Any, str]] = []
     tts = thought_tts.ThoughtTTS(
-        thought_tts.TTSSettings(enabled=True, fish_api_key=""),
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", engine="edge"),
         temp_dir=tmp_path,
         on_playback_done=lambda token, reason: done_events.append(
             (token, reason)
