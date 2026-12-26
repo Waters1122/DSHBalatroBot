@@ -2731,3 +2731,107 @@ def test_state_view_passes_total_played_counts_to_supernova_best_plays_and_hints
     )
     # 三条 10+2+2+2=36 筹码；倍率 3 + 三条总打出 4 次 = 7 => 252。
     assert trips.est_if_hit == 252
+
+
+def test_state_view_exposes_official_zh_names_for_cards_shop_pack_blinds() -> None:
+    def card(key: str, label: str, card_set: str = "JOKER", buy: int = 5) -> dict[str, Any]:
+        return {
+            "id": 1,
+            "key": key,
+            "set": card_set,
+            "label": label,
+            "value": {"effect": ""},
+            "state": {},
+            "cost": {"buy": buy, "sell": 2},
+        }
+
+    raw = RawGameState.model_validate(
+        {
+            "state": "SHOP",
+            "ante_num": 5,
+            "jokers": {
+                "count": 1,
+                "cards": [card("j_hanging_chad", "Hanging Chad")],
+            },
+            "consumables": {
+                "count": 1,
+                "cards": [card("c_cryptid", "Cryptid", "CONSUMABLE")],
+            },
+            "pack": {
+                "count": 1,
+                "cards": [card("j_drivers_license", "Driver's License")],
+            },
+            "shop": {
+                "count": 1,
+                "cards": [card("j_mime", "Mime")],
+            },
+            "vouchers": {
+                "count": 1,
+                "cards": [card("v_magic_trick", "Magic Trick", "VOUCHER", 10)],
+            },
+            "packs": {
+                "count": 1,
+                "cards": [card("p_arcana_normal_4", "Arcana Pack", "BOOSTER", 4)],
+            },
+            "blinds": {
+                "small": {
+                    "type": "SMALL",
+                    "status": "UPCOMING",
+                    "name": "Small Blind",
+                    "score": 300,
+                    "tag_name": "Voucher Tag",
+                },
+                "big": {
+                    "type": "BIG",
+                    "status": "UPCOMING",
+                    "name": "Big Blind",
+                    "score": 450,
+                    "tag_name": "D6 Tag",
+                },
+                "boss": {
+                    "type": "BOSS",
+                    "status": "UPCOMING",
+                    "name": "Violet Vessel",
+                    "effect": "Very large blind",
+                    "score": 600,
+                },
+            },
+        }
+    )
+    view = StateView.from_raw(raw)
+    assert view.jokers[0].zh_name == "未断选票"
+    assert view.consumables[0].zh_name == "神秘生物"
+    assert view.pack[0].zh_name == "驾驶执照"
+
+    shop_by_key = {offer.key: offer for offer in view.shop}
+    assert shop_by_key["j_mime"].zh_name == "哑剧演员"
+    assert shop_by_key["v_magic_trick"].zh_name == "魔术"
+    assert shop_by_key["p_arcana_normal_4"].zh_name == "秘术包"
+
+    assert view.blinds["small"].zh_name == "小盲注"
+    assert view.blinds["small"].tag_zh_name == "优惠券标签"
+    assert view.blinds["big"].zh_name == "大盲注"
+    assert view.blinds["big"].tag_zh_name == "D6标签"
+    assert view.blinds["boss"].zh_name == "靛紫之杯"
+    assert view.blinds["boss"].tag_zh_name is None
+
+    dumped = view.to_dict()
+    assert dumped["jokers"][0]["zh_name"] == "未断选票"
+    assert dumped["consumables"][0]["zh_name"] == "神秘生物"
+    assert dumped["pack"][0]["zh_name"] == "驾驶执照"
+    assert dumped["blinds"]["small"]["zh_name"] == "小盲注"
+    assert dumped["blinds"]["small"]["tag_zh_name"] == "优惠券标签"
+    assert "tag_zh_name" not in dumped["blinds"]["boss"]
+
+    # 未知普通扑克牌不会凭空生成官方中文名。
+    unknown = RawGameState.model_validate(
+        {
+            "state": "SHOP",
+            "shop": {
+                "count": 1,
+                "cards": [card("H_K", "King of Hearts", "DEFAULT")],
+            },
+        }
+    )
+    assert StateView.from_raw(unknown).shop[0].zh_name is None
+    assert "zh_name" not in StateView.from_raw(unknown).to_dict()["shop"][0]

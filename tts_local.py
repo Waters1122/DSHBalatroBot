@@ -34,6 +34,7 @@ from balatro_runtime import (
     resolve_runtime_dir,
     runtime_tmp_dir,
 )
+from balatro_zh_names import EN_CARD_NAME_TO_ZH
 
 try:  # pragma: no cover - 缺少可选依赖时延迟到实际使用时再报错
     import httpx
@@ -477,6 +478,33 @@ _TERM_PATTERNS = tuple(
         key=lambda item: (-len(item[0]), item[0]),
     )
 )
+
+
+def _card_name_pattern(name: str) -> re.Pattern[str]:
+    """为官方英文牌名构造词边界正则；兼容中英文弯直撇号与多个空格。"""
+
+    parts: list[str] = []
+    for part in name.split():
+        escaped = re.escape(part)
+        if "'" in part:
+            escaped = escaped.replace("\\'", "'").replace("'", "['’]")
+        parts.append(escaped)
+    body = r"\s+".join(parts)
+    return re.compile(
+        rf"(?<![A-Za-z0-9_]){body}(?![A-Za-z0-9_])",
+        re.IGNORECASE,
+    )
+
+
+# 官方具体牌名英文 → 官方简体中文名的 TTS 兜底；按长度降序且使用词边界，
+# 避免误伤 Boss/DNA/Tag/Buff/Debuff/Reroll/Steel/Glass/J/Q/K/A 与数字。
+_CARD_NAME_PATTERNS = tuple(
+    (_card_name_pattern(name), replacement)
+    for name, replacement in sorted(
+        EN_CARD_NAME_TO_ZH.items(),
+        key=lambda item: (-len(item[0]), item[0]),
+    )
+)
 _MULTIPLIER_RE = re.compile(
     r"(?<![A-Za-z0-9_])[xX×]\s*(\d+(?:\.\d+)?)"
 )
@@ -496,8 +524,11 @@ def normalize_balatro_speech(
     """把思路转成更适合中文 TTS 朗读的文本（不用于界面显示）。
 
     默认 ``translate_terms=False``：面向原生中英双语的 CosyVoice/wetext，
-    游戏常用英文（Boss、Ante、Joker、Steel、Glass、Blueprint、DNA、Flush 等）
-    与阿拉伯数字均原样保留直念，只把 ``$5``/``X3``/``+10``/``-2`` 等符号
+    游戏通用英文（Boss、Ante、Tag、Reroll、Steel、Glass、DNA、Flush 等）
+    与阿拉伯数字原样保留直念；但具体小丑/消耗牌/Boss 的官方英文专有名词
+    会先按 ``EN_CARD_NAME_TO_ZH`` 自动替换成游戏官方简体中文名（如
+    ``Hanging Chad``→``未断选票``、``Mime``→``哑剧演员``），避免模型偶发
+    英文牌名被直接念出。同时把 ``$5``/``X3``/``+10``/``-2`` 等符号
     口语化，避免 wetext 读成“五美元/艾克斯三/正十/负二”。
     仅旧版显式 ONNX（``translate_terms=True``）继续套用英中术语词表。
     """
@@ -509,6 +540,8 @@ def normalize_balatro_speech(
     result = _MULTIPLIER_RE.sub(r"乘\1", result)
     result = _PLUS_RE.sub(r"加\1", result)
     result = _MINUS_RE.sub(r"减\1", result)
+    for pattern, replacement in _CARD_NAME_PATTERNS:
+        result = pattern.sub(replacement, result)
     if translate_terms:
         for pattern, replacement in _TERM_PATTERNS:
             result = pattern.sub(replacement, result)

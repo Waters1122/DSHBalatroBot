@@ -416,15 +416,57 @@ def _infer_bonus_unit(context_text: str, key: str | None) -> str | None:
     return None
 
 
+def _driver_license_threshold(text: str) -> int:
+    """从 Driver's License 条件描述中读取增强牌阈值，缺省为官方 16。"""
+
+    match = re.search(r"至少(?:有)?\s*(\d+)", text)
+    if match is None:
+        match = re.search(r"at\s+least\s+(\d+)", text, flags=re.IGNORECASE)
+    if match is None:
+        match = re.search(
+            r"(\d+)\s*(?:张)?\s*(?:增强|Enhanced)",
+            text,
+            flags=re.IGNORECASE,
+        )
+    if match is not None:
+        threshold = int(match.group(1))
+        if threshold > 0:
+            return threshold
+    return 16
+
+
+def _driver_license_progress(effect: str) -> tuple[int | None, int | None]:
+    """解析 Driver's License 括号中的当前进度。
+
+    返回 ``(current, threshold)``：
+    - ``5/16`` / ``16/16`` 这类比例格式返回 ``(5, 16)`` / ``(16, 16)``；
+    - 官方简体中文实际输出的 ``（当前17）``、``（当前 17）`` 或英文
+      ``(Currently 17)`` 返回 ``(17, None)``（阈值从正文读取，默认 16）；
+    - 没有可识别的进度数字时返回 ``(None, None)``。
+    """
+
+    text = _normalize_effect_text(effect)
+    for match in re.finditer(r"\(([^()]*)\)", text):
+        inner = _CURRENT_PREFIX_RE.sub("", match.group(1).strip()).strip()
+        inner = inner.lstrip(":：").strip()
+        compact = re.sub(r"\s+", "", inner)
+        ratio = re.fullmatch(r"(\d+)/(\d+)", compact)
+        if ratio is not None:
+            return int(ratio.group(1)), int(ratio.group(2))
+        if re.fullmatch(r"\d+", compact):
+            return int(compact), None
+    return None, None
+
+
 def _parse_effect_bonus(
     effect: str, key: str | None = None
 ) -> tuple[float, float, float | None]:
     """从 Joker effect 中解析当前已确认的数值。
 
     返回 (chips, mult, xmult)；未解析到时为 (0, 0, None)。优先读取括号内
-    游戏给出的当前值（兼容中英文、全角/半角括号），不接受带 "/" 的条件计数
-    （例如 Driver's License 的 ``当前为 5/16``），也不会把条件描述正文里的
-    ``×3`` 误当成已生效数值。
+    游戏给出的当前值（兼容中英文、全角/半角括号），不接受条件未满足时的
+    计数（例如 Driver's License 的 ``当前为 5/16`` 或 ``当前17`` 但不足 16），
+    也不会把条件描述正文里的 ``×3`` 误当成已生效数值。
     """
 
     text = _normalize_effect_text(effect)
@@ -432,20 +474,15 @@ def _parse_effect_bonus(
         return 0.0, 0.0, None
 
     if key == "j_drivers_license":
-        # 条件型 ×M 小丑：仅当括号里的 X/Y 计数已满足（X >= Y > 0）时，
-        # 才从描述正文读取倍率；"0" 或 "5/16" 均视为未触发。
-        ratio_active = False
-        for match in re.finditer(r"\(([^()]*)\)", text):
-            inner = _CURRENT_PREFIX_RE.sub("", match.group(1).strip())
-            inner = re.sub(r"\s+", "", inner)
-            ratio = re.fullmatch(r"(\d+)/(\d+)", inner)
-            if ratio is None:
-                continue
-            numerator, denominator = int(ratio.group(1)), int(ratio.group(2))
-            if denominator > 0 and numerator >= denominator:
-                ratio_active = True
-            break
-        if not ratio_active:
+        # 条件型 ×3 小丑：支持 "16/16" 比例格式以及官方简中实际输出的
+        # "（当前17）" / "(当前 17)" / "(Currently 17)" 纯计数格式。
+        current, required = _driver_license_progress(text)
+        if current is None:
+            return 0.0, 0.0, None
+        if required is not None:
+            if required <= 0 or current < required:
+                return 0.0, 0.0, None
+        elif current < _driver_license_threshold(text):
             return 0.0, 0.0, None
         body = re.sub(r"\([^()]*\)", " ", text)
         times_in_body = re.search(
@@ -457,7 +494,7 @@ def _parse_effect_bonus(
             number = float(times_in_body.group(1))
             if number > 1:
                 return 0.0, 0.0, number
-        return 0.0, 0.0, None
+        return 0.0, 0.0, 3.0
 
     candidates: list[tuple[bool, float, float, float | None]] = []
     for match in re.finditer(r"\(([^()]*)\)", text):
@@ -677,15 +714,8 @@ def _parse_current_xmult(effect: str) -> float | None:
 
 
 def _driver_license_state_known(effect: str) -> bool:
-    text = _normalize_effect_text(effect)
-    if re.search(r"\d+\s*/\s*\d+", text):
-        return True
-    for match in re.finditer(r"\(([^()]*)\)", text):
-        inner = _CURRENT_PREFIX_RE.sub("", match.group(1).strip())
-        inner = re.sub(r"\s+", "", inner)
-        if re.fullmatch(r"\d+", inner):
-            return True
-    return False
+    current, _required = _driver_license_progress(effect)
+    return current is not None
 
 
 def _parse_joker_info(value: Any) -> _JokerInfo:

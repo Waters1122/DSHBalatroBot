@@ -17,6 +17,7 @@ from joker_data import (
     XMULT_JOKERS,
     JokerRarity,
 )
+from balatro_zh_names import lookup_zh_name
 from hand_eval import (
     best_plays as compute_best_plays,
     build_deck_summary,
@@ -290,6 +291,10 @@ class CardView(BaseModel):
     i: int = Field(description="在所属列表中的 0-based 索引。")
     key: str | None = None
     name: str | None = None
+    zh_name: str | None = Field(
+        default=None,
+        description="游戏官方简体中文名；由 key 查询官方 zh_CN 名表，未知时省略。",
+    )
     rank: str | None = None
     suit: str | None = None
     enhancement: str | None = None
@@ -329,10 +334,18 @@ class ShopOfferView(CardView):
 
 class BlindView(BaseModel):
     name: str
+    zh_name: str | None = Field(
+        default=None,
+        description="当前盲注 / Boss 的游戏官方简体中文名。",
+    )
     status: str
     score: int | float
     effect: str | None = None
     tag_name: str | None = None
+    tag_zh_name: str | None = Field(
+        default=None,
+        description="跳过该盲注所得 Tag 的游戏官方简体中文名。",
+    )
     tag_effect: str | None = None
 
 
@@ -754,6 +767,7 @@ def _owned_card_view(
         "i": index,
         "key": key,
         "name": _text(card.label) or key,
+        "zh_name": lookup_zh_name(key, card.label),
         "rarity": _joker_rarity(key, card.set),
         "effect": _text(card.value.effect),
         **_modifier_fields(card),
@@ -769,6 +783,7 @@ def _pack_card_view(index: int, card: RawCard) -> CardView:
         "i": index,
         "key": key,
         "name": _text(card.label) or key,
+        "zh_name": lookup_zh_name(key, card.label),
         "rarity": _joker_rarity(key, card.set),
         "rank": _text(card.value.rank),
         "suit": _text(card.value.suit),
@@ -905,10 +920,12 @@ class StateView(BaseModel):
         for key, blind in ordered_blinds:
             blind_views[key] = BlindView(
                 name=blind.name,
+                zh_name=lookup_zh_name(None, blind.name),
                 status=blind.status,
                 score=blind.score,
                 effect=_text(blind.effect),
                 tag_name=_text(blind.tag_name),
+                tag_zh_name=lookup_zh_name(None, blind.tag_name),
                 tag_effect=_text(blind.tag_effect),
             )
 
@@ -962,6 +979,7 @@ class StateView(BaseModel):
                     kind=offer.kind,
                     key=key,
                     name=_text(card.label) or key,
+                    zh_name=lookup_zh_name(key, card.label),
                     rank=_text(card.value.rank),
                     suit=_text(card.value.suit),
                     rarity=_joker_rarity(key, card.set),

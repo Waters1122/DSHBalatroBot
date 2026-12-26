@@ -149,14 +149,21 @@ def test_normalize_balatro_speech_defaults_to_native_english_terms() -> None:
         "Mult": "倍率",
     }
     source = " ".join(terms.keys())
-    # 默认不再套用英中词表：常见游戏英文全部原样保留，交给 CosyVoice 直念。
-    assert tts_local.normalize_balatro_speech(source) == source
+    # 默认不再套用旧英中词表：通用英文原样保留，但具体牌名会转成官方中文。
+    default_expected = source.replace("Blueprint", "蓝图").replace(
+        "Brainstorm", "头脑风暴"
+    )
+    assert tts_local.normalize_balatro_speech(source) == default_expected
     native_words = (
         "Boss Ante Joker Tag Reroll Skip Shop Steel Glass Gold Foil "
         "Holo Polychrome Negative Blueprint Brainstorm DNA Vampire "
         "Flush Pair Chips Mult Buff"
     )
-    assert tts_local.normalize_balatro_speech(native_words) == native_words
+    assert tts_local.normalize_balatro_speech(native_words) == (
+        "Boss Ante Joker Tag Reroll Skip Shop Steel Glass Gold Foil "
+        "Holo Polychrome Negative 蓝图 头脑风暴 DNA 吸血鬼 "
+        "Flush Pair Chips Mult Buff"
+    )
     # 仅旧版显式 ONNX 可 opt-in 中文词表；仍大小写不敏感且不误伤包含词。
     assert (
         tts_local.normalize_balatro_speech(
@@ -170,14 +177,14 @@ def test_normalize_balatro_speech_defaults_to_native_english_terms() -> None:
         )
         == "打boss, 小丑! Bossy Jokers"
     )
-    # 默认：Boss/Ante/Joker/Steel/Glass/Blueprint/DNA/Flush 等与数字全部保留；
-    # 仍只转换 $5 / X3 / +10 / -2 等易误读符号。
+    # 默认：Boss/Ante/Joker/Steel/Glass/DNA/Flush 等通用词与数字保留；
+    # 具体牌名 Blueprint 转官方中文“蓝图”；仍转换 $5 / X3 / +10 / -2 等符号。
     assert (
         tts_local.normalize_balatro_speech(
             "Boss 300分，Ante 8，Joker 留 Steel 和 Glass，Blueprint 配 DNA，"
             "Flush 听 Pair，10和4，25块，$5 买 X3，+10，-2。"
         )
-        == "Boss 300分，Ante 8，Joker 留 Steel 和 Glass，Blueprint 配 DNA，"
+        == "Boss 300分，Ante 8，Joker 留 Steel 和 Glass，蓝图 配 DNA，"
         "Flush 听 Pair，10和4，25块，5块 买 乘3，加10，减2。"
     )
     # 纯中文/数字/小数与多余空白。
@@ -186,6 +193,34 @@ def test_normalize_balatro_speech_defaults_to_native_english_terms() -> None:
         == "保留 红桃2.5倍 和 70 数字"
     )
     assert tts_local.normalize_balatro_speech(None) == ""  # type: ignore[arg-type]
+
+
+def test_normalize_balatro_speech_translates_official_card_names_safely() -> None:
+    source = (
+        "Boss 和 DNA 配 Tag，Buff/Debuff、Reroll，Steel/Glass，J/Q/K/A，"
+        "300分，10和4，25块，底注10。"
+        "Hanging Chad 配 Driver's License、Mime、Riff-Raff、Turtle Bean、"
+        "Photograph、Blackboard、Blueprint、Brainstorm、Vampire、Cryptid、"
+        "Violet Vessel、The Needle。"
+    )
+    expected = (
+        "Boss 和 DNA 配 Tag，Buff/Debuff、Reroll，Steel/Glass，J/Q/K/A，"
+        "300分，10和4，25块，底注10。"
+        "未断选票 配 驾驶执照、哑剧演员、乌合之众、黑龟豆、"
+        "照片、黑板、蓝图、头脑风暴、吸血鬼、神秘生物、"
+        "靛紫之杯、针。"
+    )
+    assert tts_local.normalize_balatro_speech(source) == expected
+    assert (
+        tts_local.normalize_balatro_speech(
+            "打mime和driver's license，留Steel和Glass，Bossy 不动。"
+        )
+        == "打哑剧演员和驾驶执照，留Steel和Glass，Bossy 不动。"
+    )
+    assert (
+        tts_local.normalize_balatro_speech("Driver’s License")
+        == "驾驶执照"
+    )
 
 
 def test_split_clauses_punctuation_decimals_and_short_fragments() -> None:

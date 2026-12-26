@@ -727,6 +727,32 @@ def test_face_down_jokers_do_not_affect_estimation() -> None:
             "j_drivers_license",
             (0.0, 0.0, 3.0),
         ),
+        (
+            "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前17）",
+            "j_drivers_license",
+            (0.0, 0.0, 3.0),
+        ),
+        (
+            "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前 16）",
+            "j_drivers_license",
+            (0.0, 0.0, 3.0),
+        ),
+        (
+            "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前15）",
+            "j_drivers_license",
+            (0.0, 0.0, None),
+        ),
+        (
+            "X3 Mult if you have at least 16 Enhanced cards (Currently 17)",
+            "j_drivers_license",
+            (0.0, 0.0, 3.0),
+        ),
+        (
+            "X3 Mult if you have at least 16 Enhanced cards (Currently 15)",
+            "j_drivers_license",
+            (0.0, 0.0, None),
+        ),
+        ("（当前 17）", "j_drivers_license", (0.0, 0.0, 3.0)),
         ("+60筹码 每次出牌后 -5筹码", "j_ice_cream", (60.0, 0.0, None)),
         (
             "+100 Chips, -5 Chips for every hand played",
@@ -793,6 +819,7 @@ def test_chinese_bull_erosion_and_drivers_license_evaluation() -> None:
     for effect in (
         "如果牌组中至少有16张增强牌，X3倍率（当前为0）",
         "如果牌组中至少有16张增强牌，X3倍率（当前为 5/16）",
+        "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前15）",
     ):
         license_eval = evaluate_hand(
             hand,
@@ -800,6 +827,17 @@ def test_chinese_bull_erosion_and_drivers_license_evaluation() -> None:
             jokers=[J("j_drivers_license", effect)],
         )
         assert license_eval.est == 14
+    for effect in (
+        "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前17）",
+        "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前 16）",
+        "X3 Mult if you have at least 16 Enhanced cards (Currently 17)",
+    ):
+        license_eval = evaluate_hand(
+            hand,
+            [0],
+            jokers=[J("j_drivers_license", effect)],
+        )
+        assert license_eval.est == 42
 
 
 def test_decay_jokers_model_and_plasma_estimation() -> None:
@@ -2363,8 +2401,28 @@ def test_unmodeled_scoring_jokers_filters_and_masks_fairly() -> None:
             "如果牌组中至少有16张增强牌，X3倍率（当前为 16/16）",
             name="Driver's License",
         ),
+        J(
+            "j_drivers_license",
+            "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前17）",
+            name="Driver's License",
+        ),
+        J(
+            "j_drivers_license",
+            "X3 Mult if you have at least 16 Enhanced cards (Currently 17)",
+            name="Driver's License",
+        ),
     ]
     assert unmodeled_scoring_jokers(licenses) == []
+    # 无法解析当前数量时才标为未建模。
+    assert unmodeled_scoring_jokers(
+        [
+            J(
+                "j_drivers_license",
+                "如果牌组中至少有16张增强牌，X3倍率",
+                name="Driver's License",
+            )
+        ]
+    ) == ["Driver's License"]
 
 
 _ALL_RANKS = ["2", "3", "4", "5", "6", "7", "8", "9", "T", "J", "Q", "K", "A"]
@@ -3292,6 +3350,91 @@ def test_one_eight_session_score_snapshots_vampire_and_ceremonial() -> None:
     assert unmodeled_319 == []
     assert plays_319[0].indices == (0, 1)
     assert plays_319[0].est == 245025
+
+
+def test_one_hundred_million_session_driver_license_snapshots() -> None:
+    # session-f5b4e78b step 272：Driver's License 官方简中 effect 输出为
+    # "（当前17）"（没有 17/16 比例分母）。实际结算 12,496,225。
+    jokers_272 = [
+        J("j_mime", "重新触发所有 留在手牌中的 牌的能力"),
+        J("j_blackboard", "如果留在手牌中的 所有牌都是黑桃或梅花 则X3倍率"),
+        J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+        J("j_hanging_chad", "打出的牌中 第一张计分牌 额外触发2次"),
+        J(
+            "j_drivers_license",
+            "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前17）",
+        ),
+    ]
+    plays_272, unmodeled_272 = _score_snapshot_plays(
+        [
+            C("A", "S", enhancement="STEEL"),
+            C("K", "S", enhancement="MULT"),
+            C("K", "D", enhancement="MULT"),
+            C("T", "S", enhancement="BONUS"),
+            C("5", "S", enhancement="BONUS"),
+            C("4", "S", enhancement="STEEL"),
+            C("4", "H", seal="GOLD"),
+            C("2", "S", enhancement="GOLD"),
+            C("2", "C", debuff=True),
+        ],
+        jokers_272,
+        {
+            "Flush": (4, 80, 10, 0),
+            "Pair": (3, 40, 4, 0),
+            "Two Pair": (4, 80, 5, 0),
+            "High Card": (12, 115, 12, 0),
+        },
+        hand_levels={
+            "Flush": 4,
+            "Pair": 3,
+            "Two Pair": 4,
+            "High Card": 12,
+        },
+    )
+    assert unmodeled_272 == []
+    assert plays_272[0].indices == (2, 6)
+    assert plays_272[0].est == 12496225
+
+    # session-f5b4e78b step 287：破亿那手（红封倍率K + 两张垫子，留全黑三钢）。
+    # 实际结算 258,212,761；修复 Driver's License 后必须 1 分不差。
+    plays_287, unmodeled_287 = _score_snapshot_plays(
+        [
+            C("A", "S", enhancement="STEEL"),
+            C("A", "C", seal="PURPLE"),
+            C("K", "H", enhancement="MULT", seal="RED"),
+            C("K", "C", seal="RED"),
+            C("9", "H"),
+            C("4", "S", enhancement="STEEL"),
+            C("4", "S", seal="BLUE"),
+            C("4", "S", enhancement="STEEL"),
+            C("3", "H"),
+        ],
+        [
+            J("j_mime", "重新触发所有 留在手牌中的 牌的能力"),
+            J("j_blackboard", "如果留在手牌中的 所有牌都是黑桃或梅花 则X3倍率"),
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_hanging_chad", "打出的牌中 第一张计分牌 额外触发2次"),
+            J(
+                "j_drivers_license",
+                "如果牌组中至少有 16张增强卡牌， 则X3倍率 （当前17）",
+            ),
+        ],
+        {
+            "Flush": (4, 80, 10, 0),
+            "Pair": (4, 55, 5, 0),
+            "Two Pair": (4, 80, 5, 0),
+            "High Card": (12, 115, 12, 2),
+        },
+        hand_levels={
+            "Flush": 4,
+            "Pair": 4,
+            "Two Pair": 4,
+            "High Card": 12,
+        },
+    )
+    assert unmodeled_287 == []
+    assert plays_287[0].indices == (2, 4, 8)
+    assert plays_287[0].est == 258212761
 
 
 def test_vampire_eats_enhancements_before_scoring_and_copy_boundaries() -> None:
