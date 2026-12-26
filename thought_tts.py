@@ -1182,7 +1182,16 @@ class ThoughtTTS:
 
     def _prepare_job_text(self, job: _TTSJob) -> None:
         if tts_local is not None:
-            normalized = tts_local.normalize_balatro_speech(job.display_text)
+            # 默认面向中英双语 CosyVoice/wetext 保留游戏英文直念；
+            # 仅显式旧 ONNX/dafeiyu 路径继续应用中文术语词表。
+            translate_terms = bool(
+                self._engine_candidates
+                and self._engine_candidates[0]
+                in {"onnx", "dafeiyu", "local"}
+            )
+            normalized = tts_local.normalize_balatro_speech(
+                job.display_text, translate_terms=translate_terms
+            )
             clauses = tts_local.split_clauses(normalized)
         else:
             normalized = job.display_text

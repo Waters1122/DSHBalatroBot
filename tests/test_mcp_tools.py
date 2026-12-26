@@ -677,11 +677,55 @@ def test_full_mock_game_loop_and_notes(isolated_memory: Path) -> None:
             assert backend.calls == []
 
     asyncio.run(scenario())
+
     # 测试笔记只应写入 tmp_path；真实对局可能在根目录留有 memory.json，
     # 因此这里比较前后内容，测试不得新建、改动或删除该文件。
     assert isolated_memory.exists()
     root_after = root_memory.read_bytes() if root_memory.exists() else None
     assert root_after == root_before, "测试不应改动项目根目录的 memory.json"
+
+
+def test_prompt_and_thought_schema_prefer_common_english_and_fast_compress() -> None:
+    prompt = (PROJECT_ROOT / "ACHIEVEMENT_PROMPT.md").read_text(
+        encoding="utf-8"
+    )
+    for term in (
+        "Boss",
+        "Ante",
+        "Tag",
+        "Reroll",
+        "Steel",
+        "Glass",
+        "Blueprint",
+        "DNA",
+        "Buff",
+        "≤300 字",
+        "2–3 个",
+        "best_plays.calc",
+        "严禁反推算式",
+        "五条/同花五条",
+    ):
+        assert term in prompt
+    assert "150 字以内" not in prompt
+    assert "不要花几十秒反复核对消息区间" in prompt
+    description = balatro_mcp.THOUGHT_FIELD_DESCRIPTION
+    for term in (
+        "Boss",
+        "Ante",
+        "Tag",
+        "Reroll",
+        "Steel",
+        "Glass",
+        "Blueprint",
+        "DNA",
+        "Buff",
+        "常见小丑名",
+        "D_Q",
+        "j_xxx",
+        "+80+55",
+    ):
+        assert term in description
+    assert "大段英文小丑名" not in description
 
 
 def test_round_eval_cash_out_polls_until_shop_settles() -> None:

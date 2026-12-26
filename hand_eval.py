@@ -227,6 +227,10 @@ class PlayCard:
     debuff: bool = False
     face_down: bool = False
     highlighted: bool = False
+    # STONE/WILD 被移除增强后恢复的原始点数/花色；仅用于精确模拟
+    # Vampire 等“移除增强后仍按原牌计分”的规则，不参与 Stone 的牌型判定。
+    original_rank: str | None = None
+    original_suit: str | None = None
 
 
 def parse_card(
@@ -261,6 +265,8 @@ def parse_card(
             debuff=value.debuff,
             face_down=value.face_down,
             highlighted=value.highlighted,
+            original_rank=value.original_rank,
+            original_suit=value.original_suit,
         )
 
     if index is None:
@@ -318,8 +324,10 @@ def parse_card(
     enhancement = normalize_enhancement(enhancement_value)
     edition = normalize_edition(edition_value)
     seal = normalize_seal(seal_value)
-    rank = normalize_rank(rank_value)
-    suit = normalize_suit(suit_value)
+    normalized_rank = normalize_rank(rank_value)
+    normalized_suit = normalize_suit(suit_value)
+    rank = normalized_rank
+    suit = normalized_suit
     if enhancement == "STONE":
         rank = None
         suit = None
@@ -333,6 +341,8 @@ def parse_card(
         debuff=bool(debuff_value),
         face_down=is_face_down,
         highlighted=bool(highlighted_value),
+        original_rank=normalized_rank,
+        original_suit=normalized_suit,
     )
 
 
@@ -356,6 +366,7 @@ class _JokerInfo:
     target_suit: str | None = None
     target_rank: str | None = None
     dynamic_xmult: float | None = None
+    current_xmult: float | None = None
 
 
 def _normalize_effect_text(effect: Any) -> str:
@@ -643,6 +654,28 @@ def _parse_dynamic_xmult(effect: str, default: float) -> float:
     return default
 
 
+def _parse_current_xmult(effect: str) -> float | None:
+    """解析 effect 里 ``（当前为X2.2倍率）`` / ``(Currently X2.2 Mult)``。"""
+
+    text = _normalize_effect_text(effect)
+    for match in re.finditer(r"\(([^()]*)\)", text):
+        inner = match.group(1).strip()
+        if not _CURRENT_PREFIX_RE.match(inner):
+            continue
+        cleaned = _CURRENT_PREFIX_RE.sub("", inner).strip()
+        value = re.search(r"[×xX*]\s*(\d+(?:\.\d+)?)", cleaned)
+        if value is not None:
+            return float(value.group(1))
+    value = re.search(
+        r"(?:当前为|当前|目前|Currently|Current)\s*[×xX*]\s*(\d+(?:\.\d+)?)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if value is not None:
+        return float(value.group(1))
+    return None
+
+
 def _driver_license_state_known(effect: str) -> bool:
     text = _normalize_effect_text(effect)
     if re.search(r"\d+\s*/\s*\d+", text):
@@ -695,12 +728,21 @@ def _parse_joker_info(value: Any) -> _JokerInfo:
     target_suit: str | None = None
     target_rank: str | None = None
     dynamic_xmult: float | None = None
+    current_xmult: float | None = None
     if key == "j_ancient":
         target_suit = _parse_suit_from_text(effect)
         dynamic_xmult = _parse_dynamic_xmult(effect, 1.5)
     elif key == "j_idol":
         target_suit, target_rank = _parse_idol_target(effect)
         dynamic_xmult = _parse_dynamic_xmult(effect, 2.0)
+    elif key == "j_triboulet":
+        dynamic_xmult = _parse_dynamic_xmult(effect, 2.0)
+    if key in _DYNAMIC_CURRENT_XMULT_KEYS:
+        current_xmult = _parse_current_xmult(effect)
+        if current_xmult is None and xmult is not None:
+            current_xmult = xmult
+        if current_xmult is None:
+            current_xmult = 1.0
     return _JokerInfo(
         key=key,
         effect=effect,
@@ -714,6 +756,7 @@ def _parse_joker_info(value: Any) -> _JokerInfo:
         target_suit=target_suit,
         target_rank=target_rank,
         dynamic_xmult=dynamic_xmult,
+        current_xmult=current_xmult,
     )
 
 
@@ -775,6 +818,24 @@ def unmodeled_scoring_jokers(jokers: Sequence[Any]) -> list[str]:
 
 # 静态分类无法说明数值时，唯一有明确通用倍率的一张小丑。
 _KNOWN_STATIC_XMULT = {"j_cavendish": 3.0}
+_DYNAMIC_CURRENT_XMULT_KEYS = frozenset(
+    {
+        "j_vampire",
+        "j_steel_joker",
+        "j_hologram",
+        "j_constellation",
+        "j_lucky_cat",
+        "j_glass",
+        "j_caino",
+        "j_yorick",
+        "j_campfire",
+        "j_hit_the_road",
+        "j_obelisk",
+        "j_throwback",
+        "j_madness",
+        "j_stencil",
+    }
+)
 
 _HAND_CONTAINS: dict[str, frozenset[str]] = {
     "Pair": frozenset(
@@ -827,6 +888,7 @@ _PER_CARD_KEYS = frozenset(
         "j_walkie_talkie",
         "j_ancient",
         "j_idol",
+        "j_triboulet",
     }
 )
 _RETRIGGER_KEYS = frozenset(
@@ -890,6 +952,41 @@ _MODELED_JOKERS = frozenset(
         "j_ice_cream",
         "j_popcorn",
         "j_ramen",
+        "j_abstract",
+        "j_ceremonial",
+        "j_vampire",
+        "j_supernova",
+        "j_triboulet",
+        "j_flower_pot",
+        "j_seeing_double",
+        "j_steel_joker",
+        "j_stone",
+        "j_hologram",
+        "j_constellation",
+        "j_lucky_cat",
+        "j_glass",
+        "j_caino",
+        "j_yorick",
+        "j_campfire",
+        "j_hit_the_road",
+        "j_obelisk",
+        "j_throwback",
+        "j_madness",
+        "j_bull",
+        "j_bootstraps",
+        "j_swashbuckler",
+        "j_erosion",
+        "j_fortune_teller",
+        "j_square",
+        "j_runner",
+        "j_castle",
+        "j_wee",
+        "j_red_card",
+        "j_flash",
+        "j_green_joker",
+        "j_ride_the_bus",
+        "j_trousers",
+        "j_stencil",
     }
 )
 
@@ -954,15 +1051,7 @@ _ALWAYS_UNMODELED_SCORING = frozenset(
     {
         "j_misprint",
         "j_bloodstone",
-        "j_vampire",
-        "j_flower_pot",
-        "j_seeing_double",
-        "j_hit_the_road",
-        "j_obelisk",
-        "j_campfire",
         "j_loyalty_card",
-        "j_triboulet",
-        "j_supernova",
     }
 )
 
@@ -1306,6 +1395,7 @@ class _EvalContext:
         default_factory=dict
     )
     played_this_round: Mapping[str, int] = field(default_factory=dict)
+    hand_played_counts: Mapping[str, int] = field(default_factory=dict)
 
 
 def _resolve_joker_sources(
@@ -1350,6 +1440,7 @@ def _build_context(
     deck_size: int | None = None,
     hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
     played_this_round: Mapping[str, int] | None = None,
+    hand_played_counts: Mapping[str, int] | None = None,
 ) -> _EvalContext:
     cards = tuple(parse_card(card, index) for index, card in enumerate(hand_cards))
     joker_infos = tuple(_parse_joker_info(joker) for joker in jokers)
@@ -1369,6 +1460,10 @@ def _build_context(
         str(name): int(value or 0)
         for name, value in (played_this_round or {}).items()
     }
+    played_counts = {
+        str(name): int(value or 0)
+        for name, value in (hand_played_counts or {}).items()
+    }
     normalized_deck = str(deck).strip().upper() if deck else ""
     return _EvalContext(
         cards=cards,
@@ -1384,6 +1479,7 @@ def _build_context(
         deck_size=deck_size,
         hand_base_scores=base_scores,
         played_this_round=played,
+        hand_played_counts=played_counts,
     )
 
 
@@ -1439,6 +1535,79 @@ def _apply_joker_edition(
     elif edition == "POLYCHROME":
         mult *= 1.5
     return chips, mult
+
+
+def _strip_enhancement(card: PlayCard) -> PlayCard:
+    """Vampire 在 before 阶段移除增强并恢复原牌点数/花色（保留版本/蜡封）。"""
+
+    if not card.enhancement:
+        return card
+    rank = card.rank
+    suit = card.suit
+    if card.enhancement == "STONE":
+        rank = card.original_rank
+        suit = card.original_suit
+    return replace(
+        card,
+        enhancement="",
+        rank=rank,
+        suit=suit,
+    )
+
+
+def _flower_pot_active(
+    scoring_cards: Sequence[PlayCard], *, smeared: bool
+) -> bool:
+    """Flower Pot：计分牌含四种花色（Wild 各补一个空花色）。"""
+
+    suits = {"H": 0, "D": 0, "S": 0, "C": 0}
+    for card in scoring_cards:
+        if card.enhancement == "WILD":
+            continue
+        for suit in ("H", "D", "S", "C"):
+            if _card_matches_suit(
+                card, suit, smeared=smeared, flush=True
+            ):
+                suits[suit] += 1
+                break
+    for card in scoring_cards:
+        if card.enhancement != "WILD" or card.debuff:
+            continue
+        for suit in ("H", "D", "S", "C"):
+            if suits[suit] == 0 and _card_matches_suit(
+                card, suit, smeared=smeared
+            ):
+                suits[suit] += 1
+                break
+    return all(count > 0 for count in suits.values())
+
+
+def _seeing_double_active(
+    scoring_cards: Sequence[PlayCard], *, smeared: bool
+) -> bool:
+    """Seeing Double：计分牌有一张梅花 + 至少一张其它花色。"""
+
+    suits = {"H": 0, "D": 0, "S": 0, "C": 0}
+    for card in scoring_cards:
+        if card.enhancement == "WILD" or card.debuff:
+            continue
+        for suit in ("H", "D", "S", "C"):
+            if _card_matches_suit(
+                card, suit, smeared=smeared, flush=True
+            ):
+                suits[suit] += 1
+    for card in scoring_cards:
+        if card.enhancement != "WILD" or card.debuff:
+            continue
+        for suit in ("C", "D", "S", "H"):
+            if suits[suit] == 0 and _card_matches_suit(
+                card, suit, smeared=smeared
+            ):
+                suits[suit] += 1
+                break
+    return suits["C"] > 0 and (
+        suits["H"] > 0 or suits["D"] > 0 or suits["S"] > 0
+    )
 
 
 def _context_rule_flags(
@@ -1527,6 +1696,8 @@ def _apply_card_joker_effects(
                 )
             ):
                 mult *= info.dynamic_xmult or 2.0
+        elif key == "j_triboulet" and rank in {"K", "Q"}:
+            mult *= info.dynamic_xmult or 2.0
     return chips, mult
 
 
@@ -1574,7 +1745,11 @@ def _apply_held_cards(
             )
             for _ in range(triggers):
                 mult *= 1.5
-        held_triggers = 1 + mime_count
+        held_triggers = (
+            1
+            + mime_count
+            + (1 if card.seal == "RED" and not card.debuff else 0)
+        )
         if card.rank == "K" and baron_count:
             for _ in range(held_triggers):
                 mult *= 1.5 ** baron_count
@@ -1609,6 +1784,7 @@ def _apply_main_joker_ability(
     present_hands: frozenset[str],
     selected_count: int,
     selected_set: set[int],
+    scoring_cards: Sequence[PlayCard] | None = None,
     chips: float,
     mult: float,
 ) -> tuple[float, float]:
@@ -1696,6 +1872,28 @@ def _apply_main_joker_ability(
     elif key == "j_card_sharp":
         if context.played_this_round.get(hand, 0) > 0:
             mult *= 3
+    elif key == "j_flower_pot":
+        if scoring_cards is not None and _flower_pot_active(
+            scoring_cards, smeared=smeared
+        ):
+            mult *= 3
+    elif key == "j_seeing_double":
+        if scoring_cards is not None and _seeing_double_active(
+            scoring_cards, smeared=smeared
+        ):
+            mult *= 2
+    elif key == "j_supernova":
+        played_count = context.hand_played_counts.get(
+            hand, context.played_this_round.get(hand, 0)
+        )
+        if played_count > 0:
+            mult += float(played_count)
+    elif key == "j_ceremonial":
+        if info.parsed_mult > 0:
+            mult += info.parsed_mult
+    elif key in _DYNAMIC_CURRENT_XMULT_KEYS:
+        if info.current_xmult is not None and info.current_xmult > 0:
+            mult *= info.current_xmult
     elif key in _NON_GENERIC_MAIN_KEYS:
         return chips, mult
     elif key in XMULT_JOKERS:
@@ -1742,14 +1940,45 @@ def _evaluate_indexed(
     if context.key_counts.get("j_splash", 0) > 0:
         scoring = set(range(len(selected)))
 
+    # Vampire 在 before 阶段移除计分牌的增强，后续计分不再享受增强效果；
+    # 只有第一张生效的真实 Vampire（非 Blueprint/Brainstorm 复制）吃掉增强。
+    effective_selected = list(selected)
+    vampire_xmult: dict[int, float] = {}
+    active_vampire_positions = [
+        position
+        for position, joker in enumerate(context.jokers)
+        if joker.key == "j_vampire"
+        and not joker.face_down
+        and not joker.debuff
+        and context.joker_sources[position] == position
+    ]
+    if active_vampire_positions:
+        first_vampire = active_vampire_positions[0]
+        stripped_count = 0
+        for position in sorted(scoring):
+            card = effective_selected[position]
+            if card.debuff or not card.enhancement:
+                continue
+            stripped_count += 1
+            effective_selected[position] = _strip_enhancement(card)
+        base_xmult = context.jokers[first_vampire].current_xmult
+        if base_xmult is None:
+            base_xmult = 1.0
+        vampire_xmult[first_vampire] = base_xmult + 0.1 * stripped_count
+        for other in active_vampire_positions[1:]:
+            other_xmult = context.jokers[other].current_xmult
+            vampire_xmult[other] = (
+                other_xmult if other_xmult is not None else 1.0
+            )
+
     glass_used = sum(
         1
-        for card in selected
+        for card in effective_selected
         if not card.debuff and card.enhancement == "GLASS"
     )
     high_value_used = sum(
         1
-        for card in selected
+        for card in effective_selected
         if not card.debuff
         and (
             card.enhancement in _HIGH_VALUE_ENHANCEMENTS
@@ -1795,7 +2024,7 @@ def _evaluate_indexed(
     face_positions = [
         position
         for position in sorted(scoring)
-        if _is_face_card(selected[position], pareidolia)
+        if _is_face_card(effective_selected[position], pareidolia)
     ]
     first_face_position = face_positions[0] if face_positions else None
     key_counts = context.key_counts
@@ -1808,9 +2037,12 @@ def _evaluate_indexed(
         else 0
     )
     selzer_count = key_counts.get("j_selzer", 0)
+    effective_scoring = [
+        effective_selected[position] for position in sorted(scoring)
+    ]
 
     for position in sorted(scoring):
-        card = selected[position]
+        card = effective_selected[position]
         if card.debuff:
             continue
         triggers = 1
@@ -1843,18 +2075,26 @@ def _evaluate_indexed(
         if source is not None:
             source_info = context.jokers[source]
             if source_info.key:
-                chips, mult = _apply_main_joker_ability(
-                    context,
-                    source_info.key,
-                    source_info,
-                    position_index=position,
-                    hand=hand,
-                    present_hands=present_hands,
-                    selected_count=len(indices),
-                    selected_set=selected_set,
-                    chips=chips,
-                    mult=mult,
-                )
+                if source_info.key == "j_vampire":
+                    xmult = vampire_xmult.get(source)
+                    if xmult is None:
+                        xmult = source_info.current_xmult or 1.0
+                    if xmult > 0:
+                        mult *= xmult
+                else:
+                    chips, mult = _apply_main_joker_ability(
+                        context,
+                        source_info.key,
+                        source_info,
+                        position_index=position,
+                        hand=hand,
+                        present_hands=present_hands,
+                        selected_count=len(indices),
+                        selected_set=selected_set,
+                        scoring_cards=effective_scoring,
+                        chips=chips,
+                        mult=mult,
+                    )
         chips, mult = _apply_joker_edition(joker.edition, chips, mult)
 
     if context.deck == "PLASMA":
@@ -1896,6 +2136,7 @@ def evaluate_hand(
     deck_size: int | None = None,
     hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
     played_this_round: Mapping[str, int] | None = None,
+    hand_played_counts: Mapping[str, int] | None = None,
 ) -> HandEvaluation:
     """估分一个具体出牌组合；indices 是当前手牌中的 0-based 索引。"""
 
@@ -1918,6 +2159,7 @@ def evaluate_hand(
         deck_size=deck_size,
         hand_base_scores=hand_base_scores,
         played_this_round=played_this_round,
+        hand_played_counts=hand_played_counts,
     )
     if any(context.cards[index].face_down for index in indices):
         raise ValueError("selected_indices 不能包含背面朝上的暗牌")
@@ -2168,6 +2410,7 @@ def best_plays(
     deck_size: int | None = None,
     hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
     played_this_round: Mapping[str, int] | None = None,
+    hand_played_counts: Mapping[str, int] | None = None,
     limit: int = 4,
 ) -> list[BestPlay]:
     """枚举 1–5 张组合，去重并返回最有价值的前 limit 个候选。"""
@@ -2184,6 +2427,7 @@ def best_plays(
         deck_size=deck_size,
         hand_base_scores=hand_base_scores,
         played_this_round=played_this_round,
+        hand_played_counts=hand_played_counts,
     )
     highlighted = {
         index
@@ -2435,6 +2679,22 @@ def _hypergeom_any_pair(
 def _parse_deck_stats(
     deck_cards: Sequence[Any],
 ) -> tuple[int, dict[str, int], int, dict[str, int]]:
+    deck_n, suit_counts, wild_count, rank_counts, _, _ = (
+        _parse_deck_stats_full(deck_cards)
+    )
+    return deck_n, suit_counts, wild_count, rank_counts
+
+
+def _parse_deck_stats_full(
+    deck_cards: Sequence[Any],
+) -> tuple[
+    int,
+    dict[str, int],
+    int,
+    dict[str, int],
+    int,
+    dict[tuple[str, str], int],
+]:
     parsed = [
         parse_card(card, index, mask_face_down=False)
         for index, card in enumerate(deck_cards)
@@ -2442,7 +2702,20 @@ def _parse_deck_stats(
     suit_counts = {suit: 0 for suit in SUIT_CODES}
     rank_counts = {rank: 0 for rank in RANK_STRENGTH}
     wild_count = 0
+    steel_count = 0
+    rank_suit_counts: dict[tuple[str, str], int] = {}
     for card in parsed:
+        if card.enhancement == "STEEL":
+            steel_count += 1
+        if (
+            card.enhancement not in {"STONE", "WILD"}
+            and card.rank
+            and card.suit
+        ):
+            rank_suit_key = (card.rank, card.suit)
+            rank_suit_counts[rank_suit_key] = (
+                rank_suit_counts.get(rank_suit_key, 0) + 1
+            )
         if card.enhancement == "STONE":
             continue
         if card.enhancement == "WILD":
@@ -2451,7 +2724,14 @@ def _parse_deck_stats(
             suit_counts[card.suit] += 1
         if card.rank in rank_counts:
             rank_counts[card.rank] += 1
-    return len(parsed), suit_counts, wild_count, rank_counts
+    return (
+        len(parsed),
+        suit_counts,
+        wild_count,
+        rank_counts,
+        steel_count,
+        rank_suit_counts,
+    )
 
 
 def _discard_sort_key(card: PlayCard, position: int) -> tuple[int, int, int]:
@@ -2585,6 +2865,7 @@ def compute_draw_hints(
     deck_size: int | None = None,
     hand_base_scores: Mapping[str, tuple[float, float]] | None = None,
     played_this_round: Mapping[str, int] | None = None,
+    hand_played_counts: Mapping[str, int] | None = None,
     current_best_est: int | None = None,
     limit: int = 3,
 ) -> list[DrawHint]:
@@ -2607,6 +2888,7 @@ def compute_draw_hints(
             deck_size=deck_size,
             hand_base_scores=hand_base_scores,
             played_this_round=played_this_round,
+            hand_played_counts=hand_played_counts,
         )
         current_best_est = max(
             (play.est for play in current_plays), default=0
@@ -2625,17 +2907,35 @@ def compute_draw_hints(
         deck_size=deck_size,
         hand_base_scores=hand_base_scores,
         played_this_round=played_this_round,
+        hand_played_counts=hand_played_counts,
     )
     cards = list(context.cards)
     four_fingers, shortcut, smeared, _ = _context_rule_flags(context)
-    deck_n, suit_counts, wild_count, rank_counts = _parse_deck_stats(
-        deck_cards
-    )
+    (
+        deck_n,
+        suit_counts,
+        wild_count,
+        rank_counts,
+        deck_steel_count,
+        rank_suit_counts,
+    ) = _parse_deck_stats_full(deck_cards)
     if deck_n <= 0:
         return []
 
-    def estimate(synthetic: Sequence[PlayCard]) -> int:
+    def estimate(
+        synthetic: Sequence[PlayCard],
+        selected_indices: Sequence[int] | None = None,
+    ) -> int:
         if not synthetic:
+            return 0
+        indices = (
+            tuple(range(len(synthetic)))
+            if selected_indices is None
+            else tuple(sorted(int(index) for index in selected_indices))
+        )
+        if not 1 <= len(indices) <= 5:
+            return 0
+        if any(index < 0 or index >= len(synthetic) for index in indices):
             return 0
         try:
             synthetic_context = _build_context(
@@ -2650,10 +2950,11 @@ def compute_draw_hints(
                 deck_size=deck_size,
                 hand_base_scores=hand_base_scores,
                 played_this_round=played_this_round,
+                hand_played_counts=hand_played_counts,
             )
             evaluation = _evaluate_indexed(
                 synthetic_context,
-                tuple(range(len(synthetic))),
+                indices,
             )
         except (ValueError, KeyError):
             return 0
@@ -2858,7 +3159,7 @@ def compute_draw_hints(
     already_full_house = (
         len(trip_ranks) >= 1 and len(pair_ranks) >= 2
     )
-    if len(pair_ranks) >= 2 and not already_full_house:
+    if len(pair_ranks) >= 2:
         chosen_pairs = sorted(
             pair_ranks,
             key=lambda rank: -RANK_STRENGTH[rank],
@@ -2914,7 +3215,7 @@ def compute_draw_hints(
                     probability,
                     estimate(synthetic),
                 )
-    elif trip_ranks and not pair_ranks[1:] and not already_full_house:
+    if trip_ranks:
         trip_rank = max(
             trip_ranks, key=lambda rank: RANK_STRENGTH[rank]
         )
@@ -3029,13 +3330,7 @@ def compute_draw_hints(
                         )
                     ]
                     est_if_hit = estimate(synthetic)
-                    if est_if_hit > 0 and (
-                        est_if_hit > current_best_est * 1.5
-                        or (
-                            need is not None
-                            and est_if_hit >= need
-                        )
-                    ):
+                    if est_if_hit > 0:
                         add_candidate(
                             discard,
                             "Three of a Kind",
@@ -3044,7 +3339,436 @@ def compute_draw_hints(
                             est_if_hit,
                         )
 
-    def hint_rank(hint: DrawHint) -> tuple[int, int, int, int]:
+    # 5) 后期留手倍率引擎（Steel / Red Seal / Baron 的 K / Shoot the Moon 的 Q）
+    #    与高等级 Pair / Photograph / Card Sharp：保留核心留手牌 + 单张目标点数
+    #    （人头 K/Q/J 或最高收益单牌），弃杂牌追成对；同时支持已有对子/高牌时
+    #    弃杂牌摸更多 Steel / Baron K / Shoot the Moon Q 进留手区。
+    key_counts = context.key_counts
+    pair_level = max(1, int(context.hand_levels.get("Pair", 1) or 1))
+    baron_count = key_counts.get("j_baron", 0)
+    shoot_count = key_counts.get("j_shoot_the_moon", 0)
+    hold_mult_cores: set[int] = set()
+    for position in eligible_positions:
+        card = cards[position]
+        if card.debuff:
+            continue
+        if card.enhancement == "STEEL":
+            hold_mult_cores.add(position)
+        elif card.rank == "K" and baron_count:
+            hold_mult_cores.add(position)
+        elif card.rank == "Q" and shoot_count:
+            hold_mult_cores.add(position)
+    hold_engine_active = (
+        bool(hold_mult_cores)
+        or key_counts.get("j_photograph", 0) > 0
+        or key_counts.get("j_card_sharp", 0) > 0
+        or pair_level >= 3
+    )
+    rank_suit_groups: dict[tuple[str, str], list[int]] = {}
+    for position in eligible_positions:
+        card = cards[position]
+        if card.rank and card.suit and card.enhancement != "WILD":
+            rank_suit_groups.setdefault(
+                (card.rank, card.suit), []
+            ).append(position)
+    if not hold_engine_active and (
+        deck_steel_count > 0
+        or (baron_count and rank_counts.get("K", 0) > 0)
+        or (shoot_count and rank_counts.get("Q", 0) > 0)
+    ):
+        hold_engine_active = True
+    if hold_engine_active:
+        core_ranks = {
+            cards[position].rank
+            for position in hold_mult_cores
+            if cards[position].rank
+        }
+        singleton_by_rank: dict[str, int] = {}
+        for rank, positions in rank_positions.items():
+            if rank in core_ranks:
+                continue
+            visible = [
+                position
+                for position in positions
+                if position not in hold_mult_cores
+                and not cards[position].debuff
+            ]
+            if len(visible) == 1:
+                singleton_by_rank[rank] = visible[0]
+        face_targets = [
+            rank
+            for rank in ("K", "Q", "J")
+            if rank in singleton_by_rank and rank_counts.get(rank, 0) > 0
+        ]
+        if face_targets:
+            target_ranks = face_targets[:3]
+        else:
+            single_with_outs = [
+                rank
+                for rank in singleton_by_rank
+                if rank_counts.get(rank, 0) > 0
+            ]
+            target_ranks = (
+                [
+                    max(
+                        single_with_outs,
+                        key=lambda rank: (
+                            RANK_CHIPS.get(rank, 0),
+                            RANK_STRENGTH[rank],
+                        ),
+                    )
+                ]
+                if single_with_outs
+                else []
+            )
+        if target_ranks:
+            keep_positions = set(hold_mult_cores) | {
+                singleton_by_rank[rank] for rank in target_ranks
+            }
+            discard = _choose_discard(
+                cards, keep_positions, forced_positions
+            )
+            if discard:
+                discard_set = set(discard)
+                kept_positions = [
+                    position
+                    for position in range(len(cards))
+                    if position not in discard_set
+                ]
+                outs_total = sum(
+                    rank_counts.get(rank, 0) for rank in target_ranks
+                )
+                probability = _hypergeom_at_least(
+                    deck_n, outs_total, len(discard), 1
+                )
+                if int(round(probability * 100)) >= 15:
+                    estimate_rank = max(
+                        target_ranks,
+                        key=lambda rank: (
+                            RANK_CHIPS.get(rank, 0),
+                            RANK_STRENGTH[rank],
+                        ),
+                    )
+                    synthetic = [
+                        cards[position] for position in kept_positions
+                    ]
+                    selected = [
+                        index
+                        for index, card in enumerate(synthetic)
+                        if card.rank == estimate_rank
+                        and not card.debuff
+                        and card.enhancement != "STONE"
+                    ]
+                    synthetic.append(
+                        PlayCard(
+                            index=0,
+                            rank=estimate_rank,
+                            suit=representative_suit,
+                        )
+                    )
+                    selected.append(len(synthetic) - 1)
+                    best_est = estimate(synthetic, selected)
+                    rank_label = "/".join(
+                        _display_rank(rank) for rank in target_ranks
+                    )
+                    add_candidate(
+                        discard,
+                        f"Pair({rank_label})",
+                        f"{rank_label}×{outs_total}张",
+                        probability,
+                        best_est,
+                    )
+
+        # 已有可打对子/高牌时，弃掉非核心杂牌摸更多留手牌进留手区。
+        play_pair_candidates: list[tuple[str, tuple[int, ...]]] = []
+        for rank, positions in rank_positions.items():
+            visible = [
+                position
+                for position in positions
+                if not cards[position].debuff
+            ]
+            if len(visible) >= 2:
+                ordered = sorted(
+                    visible,
+                    key=lambda position: (
+                        int(cards[position].enhancement == "STEEL"),
+                        position,
+                    ),
+                )
+                play_pair_candidates.append((rank, tuple(ordered[:2])))
+        if play_pair_candidates:
+            play_pair_candidates.sort(
+                key=lambda item: (
+                    RANK_CHIPS.get(item[0], 0),
+                    RANK_STRENGTH[item[0]],
+                ),
+                reverse=True,
+            )
+            play_positions = play_pair_candidates[0][1]
+        else:
+            visible_cards = [
+                position
+                for position in eligible_positions
+                if not cards[position].debuff
+                and cards[position].rank in RANK_STRENGTH
+            ]
+            if not visible_cards:
+                visible_cards = []
+            play_positions = (
+                (
+                    max(
+                        visible_cards,
+                        key=lambda position: (
+                            RANK_CHIPS.get(
+                                cards[position].rank or "", 0
+                            ),
+                            RANK_STRENGTH.get(
+                                cards[position].rank or "", 0
+                            ),
+                        ),
+                    ),
+                )
+                if visible_cards
+                else ()
+            )
+        if play_positions and (
+            deck_steel_count > 0
+            or (baron_count and rank_counts.get("K", 0) > 0)
+            or (shoot_count and rank_counts.get("Q", 0) > 0)
+        ):
+            keep_positions = set(hold_mult_cores) | set(play_positions)
+            discard = _choose_discard(
+                cards, keep_positions, forced_positions
+            )
+            if discard:
+                discard_set = set(discard)
+                kept_positions = [
+                    position
+                    for position in range(len(cards))
+                    if position not in discard_set
+                ]
+                position_map = {
+                    old: new
+                    for new, old in enumerate(kept_positions)
+                }
+                selected_indices = [
+                    position_map[position]
+                    for position in play_positions
+                    if position in position_map
+                ]
+                if 1 <= len(selected_indices) <= 5:
+                    kept_cards = [
+                        cards[position] for position in kept_positions
+                    ]
+
+                    def add_hold_gain(
+                        target: str,
+                        outs_count: int,
+                        outs_label: str,
+                        draw_card: PlayCard,
+                    ) -> None:
+                        if outs_count <= 0:
+                            return
+                        probability = _hypergeom_at_least(
+                            deck_n, outs_count, len(discard), 1
+                        )
+                        synthetic = kept_cards + [draw_card]
+                        add_candidate(
+                            discard,
+                            target,
+                            f"{outs_label}×{outs_count}张",
+                            probability,
+                            estimate(synthetic, selected_indices),
+                        )
+
+                    if deck_steel_count > 0:
+                        add_hold_gain(
+                            "Steel留手",
+                            deck_steel_count,
+                            "Steel",
+                            PlayCard(
+                                index=0,
+                                rank="2",
+                                suit="S",
+                                enhancement="STEEL",
+                            ),
+                        )
+                    if baron_count and rank_counts.get("K", 0) > 0:
+                        add_hold_gain(
+                            "K留手(Baron)",
+                            rank_counts["K"],
+                            "K",
+                            PlayCard(
+                                index=0,
+                                rank="K",
+                                suit=representative_suit,
+                            ),
+                        )
+                    if (
+                        shoot_count
+                        and rank_counts.get("Q", 0) > 0
+                    ):
+                        add_hold_gain(
+                            "Q留手(Shoot the Moon)",
+                            rank_counts["Q"],
+                            "Q",
+                            PlayCard(
+                                index=0,
+                                rank="Q",
+                                suit=representative_suit,
+                            ),
+                        )
+
+    # 6) 四条 / 五条 / 同花五条追牌（适配后期 Death / Strength 改牌构筑）。
+    for rank, positions in rank_positions.items():
+        visible = [
+            position for position in positions
+        ]
+        count = len(visible)
+        if count < 3:
+            continue
+        if count == 3 and rank_counts.get(rank, 0) > 0:
+            keep_positions = set(visible) | set(hold_mult_cores)
+            discard = _choose_discard(
+                cards, keep_positions, forced_positions
+            )
+            if discard:
+                discard_set = set(discard)
+                kept_positions = [
+                    position
+                    for position in range(len(cards))
+                    if position not in discard_set
+                ]
+                position_map = {
+                    old: new
+                    for new, old in enumerate(kept_positions)
+                }
+                synthetic = [
+                    cards[position] for position in kept_positions
+                ]
+                selected = [
+                    position_map[position]
+                    for position in visible
+                    if position in position_map
+                ]
+                synthetic.append(
+                    PlayCard(
+                        index=0,
+                        rank=rank,
+                        suit=representative_suit,
+                    )
+                )
+                selected.append(len(synthetic) - 1)
+                outs_count = rank_counts[rank]
+                probability = _hypergeom_at_least(
+                    deck_n, outs_count, len(discard), 1
+                )
+                add_candidate(
+                    discard,
+                    "Four of a Kind",
+                    f"{_display_rank(rank)}×{outs_count}张",
+                    probability,
+                    estimate(synthetic, selected),
+                )
+        if count in (3, 4):
+            needed = 5 - count
+            outs_count = rank_counts.get(rank, 0)
+            if outs_count >= needed:
+                keep_positions = set(visible) | set(hold_mult_cores)
+                discard = _choose_discard(
+                    cards, keep_positions, forced_positions
+                )
+                if discard and len(discard) >= needed:
+                    discard_set = set(discard)
+                    kept_positions = [
+                        position
+                        for position in range(len(cards))
+                        if position not in discard_set
+                    ]
+                    probability = _hypergeom_at_least(
+                        deck_n, outs_count, len(discard), needed
+                    )
+                    kept_cards = [
+                        cards[position] for position in kept_positions
+                    ]
+                    existing_suits = {
+                        cards[position].suit for position in visible
+                    }
+                    draw_suit = (
+                        next(
+                            suit
+                            for suit in SUIT_CODES
+                            if suit not in existing_suits
+                        )
+                        if len(existing_suits) == 1
+                        else representative_suit
+                    )
+                    synthetic = list(kept_cards) + [
+                        PlayCard(
+                            index=0,
+                            rank=rank,
+                            suit=draw_suit,
+                        )
+                        for _ in range(needed)
+                    ]
+                    selected = [
+                        index
+                        for index, card in enumerate(synthetic)
+                        if card.rank == rank
+                        and card.enhancement != "STONE"
+                    ]
+                    add_candidate(
+                        discard,
+                        "Five of a Kind",
+                        f"{_display_rank(rank)}×{outs_count}张",
+                        probability,
+                        estimate(synthetic, selected),
+                    )
+    for (rank, suit) in rank_suit_groups:
+        positions = [
+            position
+            for position in rank_suit_groups[(rank, suit)]
+        ]
+        count = len(positions)
+        if count not in (3, 4):
+            continue
+        needed = 5 - count
+        outs_count = rank_suit_counts.get((rank, suit), 0)
+        if outs_count < needed:
+            continue
+        keep_positions = set(positions) | set(hold_mult_cores)
+        discard = _choose_discard(cards, keep_positions, forced_positions)
+        if not discard or len(discard) < needed:
+            continue
+        discard_set = set(discard)
+        kept_positions = [
+            position
+            for position in range(len(cards))
+            if position not in discard_set
+        ]
+        probability = _hypergeom_at_least(
+            deck_n, outs_count, len(discard), needed
+        )
+        synthetic = [
+            cards[position] for position in kept_positions
+        ] + [
+            PlayCard(index=0, rank=rank, suit=suit)
+            for _ in range(needed)
+        ]
+        selected = [
+            index
+            for index, card in enumerate(synthetic)
+            if card.rank == rank and card.suit == suit
+        ]
+        add_candidate(
+            discard,
+            "Flush Five",
+            f"{_display_rank(rank)}{_SUIT_CN_NAMES[suit]}×{outs_count}张",
+            probability,
+            estimate(synthetic, selected),
+        )
+
+    def hint_rank(hint: DrawHint) -> tuple[int, ...]:
         can_clear = int(
             need is not None and hint.est_if_hit >= need
         )
@@ -3052,17 +3776,14 @@ def compute_draw_hints(
             can_clear,
             hint.est_if_hit * hint.hit_pct,
             hint.hit_pct,
+            int(hint.target == "Flush Five"),
             hint.est_if_hit,
         )
 
     ranked = sorted(candidates, key=hint_rank, reverse=True)
     result: list[DrawHint] = []
     for hint in ranked:
-        if any(
-            existing.target == hint.target
-            or existing.discard == hint.discard
-            for existing in result
-        ):
+        if any(existing.target == hint.target for existing in result):
             continue
         result.append(hint)
         if len(result) >= limit:

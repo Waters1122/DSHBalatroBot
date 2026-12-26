@@ -2650,3 +2650,84 @@ def test_power_hint_projection_fairness_and_stage_boundaries() -> None:
     )
     assert unmodeled_shop.power_hint is not None
     assert unmodeled_shop.power_hint["unmodeled"] == ["Misprint"]
+
+
+def test_state_view_passes_total_played_counts_to_supernova_best_plays_and_hints() -> None:
+    hand = [
+        _raw_play_card("2", "Spades"),
+        _raw_play_card("2", "Hearts"),
+        _raw_play_card("K", "Clubs"),
+        _raw_play_card("7", "Diamonds"),
+        _raw_play_card("8", "Spades"),
+        _raw_play_card("9", "Hearts"),
+        _raw_play_card("3", "Clubs"),
+        _raw_play_card("4", "Diamonds"),
+    ]
+    deck = [
+        _raw_play_card("2", "Clubs"),
+        _raw_play_card("2", "Diamonds"),
+    ] + [
+        _raw_play_card(rank, "Spades")
+        for rank in ["5", "6", "7", "8", "9", "T", "J", "Q", "K", "A"]
+    ]
+    view = StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "round": {"chips": 0, "hands_left": 4, "discards_left": 2},
+            "blinds": {
+                "big": {
+                    "type": "BIG",
+                    "status": "CURRENT",
+                    "name": "Big Blind",
+                    "effect": "",
+                    "score": 100000,
+                }
+            },
+            "hand": {
+                "count": len(hand),
+                "limit": 8,
+                "highlighted_limit": 5,
+                "cards": hand,
+            },
+            "jokers": {
+                "count": 1,
+                "limit": 5,
+                "cards": [
+                    _raw_joker(
+                        "j_supernova",
+                        effect="把本牌型本赛局打出次数加到倍率上",
+                    )
+                ],
+            },
+            "cards": {"count": len(deck), "limit": 0, "cards": deck},
+            "hands": {
+                "Pair": {
+                    "order": 1,
+                    "level": 1,
+                    "chips": 10,
+                    "mult": 2,
+                    "played": 5,
+                    "played_this_round": 1,
+                },
+                "Three of a Kind": {
+                    "order": 2,
+                    "level": 1,
+                    "chips": 30,
+                    "mult": 3,
+                    "played": 4,
+                    "played_this_round": 0,
+                },
+            },
+        }
+    )
+    assert view.best_plays is not None
+    pair_play = next(play for play in view.best_plays if play.hand == "Pair")
+    # 10+2+2=14 筹码；倍率 2 + Pair 本赛局总打出 5 次 = 7 => 98。
+    assert pair_play.est == 98
+    assert view.eval_unmodeled is None
+    assert view.draw_hints is not None
+    trips = next(
+        hint for hint in view.draw_hints if hint.target == "Three of a Kind"
+    )
+    # 三条 10+2+2+2=36 筹码；倍率 3 + 三条总打出 4 次 = 7 => 252。
+    assert trips.est_if_hit == 252

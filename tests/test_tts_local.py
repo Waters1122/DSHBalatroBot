@@ -105,12 +105,12 @@ def test_verify_dafeiyu_model_size_and_sha_mismatch(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_normalize_balatro_speech_symbols_and_terms() -> None:
+def test_normalize_balatro_speech_defaults_to_native_english_terms() -> None:
     assert (
         tts_local.normalize_balatro_speech(
             "X3.5 x3 ×3 +20 -1 $15，打Boss进Ante 8。"
         )
-        == "乘3.5 乘3 乘3 加20 减1 15块，打Boss进底注 8。"
+        == "乘3.5 乘3 乘3 加20 减1 15块，打Boss进Ante 8。"
     )
     terms = {
         "Small Blind": "小盲",
@@ -149,19 +149,36 @@ def test_normalize_balatro_speech_symbols_and_terms() -> None:
         "Mult": "倍率",
     }
     source = " ".join(terms.keys())
-    expected = " ".join(terms.values())
-    assert tts_local.normalize_balatro_speech(source) == expected
-    # 大小写不敏感、中文紧邻英文按 ASCII 词边界替换；不误伤包含词。
-    assert (
-        tts_local.normalize_balatro_speech("打boss, joker! Bossy Jokers")
-        == "打boss, 小丑! Bossy Jokers"
+    # 默认不再套用英中词表：常见游戏英文全部原样保留，交给 CosyVoice 直念。
+    assert tts_local.normalize_balatro_speech(source) == source
+    native_words = (
+        "Boss Ante Joker Tag Reroll Skip Shop Steel Glass Gold Foil "
+        "Holo Polychrome Negative Blueprint Brainstorm DNA Vampire "
+        "Flush Pair Chips Mult Buff"
     )
-    # Boss、阿拉伯数字、DNA 与 J/Q/K/A 原样保留；仅转换小丑牌符号。
+    assert tts_local.normalize_balatro_speech(native_words) == native_words
+    # 仅旧版显式 ONNX 可 opt-in 中文词表；仍大小写不敏感且不误伤包含词。
     assert (
         tts_local.normalize_balatro_speech(
-            "Boss 300分，10和4，25块，底注8，DNA 与 J/Q/K/A 留着，$5 买 X3，+10，-2。"
+            source, translate_terms=True
         )
-        == "Boss 300分，10和4，25块，底注8，DNA 与 J/Q/K/A 留着，5块 买 乘3，加10，减2。"
+        == " ".join(terms.values())
+    )
+    assert (
+        tts_local.normalize_balatro_speech(
+            "打boss, joker! Bossy Jokers", translate_terms=True
+        )
+        == "打boss, 小丑! Bossy Jokers"
+    )
+    # 默认：Boss/Ante/Joker/Steel/Glass/Blueprint/DNA/Flush 等与数字全部保留；
+    # 仍只转换 $5 / X3 / +10 / -2 等易误读符号。
+    assert (
+        tts_local.normalize_balatro_speech(
+            "Boss 300分，Ante 8，Joker 留 Steel 和 Glass，Blueprint 配 DNA，"
+            "Flush 听 Pair，10和4，25块，$5 买 X3，+10，-2。"
+        )
+        == "Boss 300分，Ante 8，Joker 留 Steel 和 Glass，Blueprint 配 DNA，"
+        "Flush 听 Pair，10和4，25块，5块 买 乘3，加10，减2。"
     )
     # 纯中文/数字/小数与多余空白。
     assert (

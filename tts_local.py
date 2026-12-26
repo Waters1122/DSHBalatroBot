@@ -490,11 +490,16 @@ _DOLLAR_RE = re.compile(r"[$＄]\s*(\d+(?:\.\d+)?)")
 _WHITESPACE_RE = re.compile(r"\s+")
 
 
-def normalize_balatro_speech(text: str) -> str:
+def normalize_balatro_speech(
+    text: str, translate_terms: bool = False
+) -> str:
     """把思路转成更适合中文 TTS 朗读的文本（不用于界面显示）。
 
-    保留 Boss、DNA、J/Q/K/A 等游戏常用英文与阿拉伯数字原样，交给
-    wetext/CosyVoice 自然朗读；只转换小丑牌符号与易被读错的术语。
+    默认 ``translate_terms=False``：面向原生中英双语的 CosyVoice/wetext，
+    游戏常用英文（Boss、Ante、Joker、Steel、Glass、Blueprint、DNA、Flush 等）
+    与阿拉伯数字均原样保留直念，只把 ``$5``/``X3``/``+10``/``-2`` 等符号
+    口语化，避免 wetext 读成“五美元/艾克斯三/正十/负二”。
+    仅旧版显式 ONNX（``translate_terms=True``）继续套用英中术语词表。
     """
 
     if not isinstance(text, str):
@@ -504,8 +509,9 @@ def normalize_balatro_speech(text: str) -> str:
     result = _MULTIPLIER_RE.sub(r"乘\1", result)
     result = _PLUS_RE.sub(r"加\1", result)
     result = _MINUS_RE.sub(r"减\1", result)
-    for pattern, replacement in _TERM_PATTERNS:
-        result = pattern.sub(replacement, result)
+    if translate_terms:
+        for pattern, replacement in _TERM_PATTERNS:
+            result = pattern.sub(replacement, result)
     return _WHITESPACE_RE.sub(" ", result).strip()
 
 
@@ -2087,7 +2093,7 @@ def _run_bench(model_dir: Path | None = None) -> int:
     backend.warmup()
     print(f"warmup_ms={(time.perf_counter() - t0) * 1000:.1f}")
     for index, text in enumerate(_CLI_SAMPLES, 1):
-        normalized = normalize_balatro_speech(text)
+        normalized = normalize_balatro_speech(text, translate_terms=True)
         clauses = split_clauses(normalized)
         print(f"sample_{index}: clauses={len(clauses)} text={normalized}")
         t_clause = time.perf_counter()
@@ -2119,7 +2125,7 @@ def _run_sample(model_dir: Path | None = None, output_dir: Path | None = None) -
         else _local_appdata_dir() / "BalatroBot" / "samples"
     )
     for index, text in enumerate(_CLI_SAMPLES, 1):
-        normalized = normalize_balatro_speech(text)
+        normalized = normalize_balatro_speech(text, translate_terms=True)
         clauses = split_clauses(normalized)
         all_pcm = bytearray()
         sample_rate = DEFAULT_LOCAL_SAMPLE_RATE

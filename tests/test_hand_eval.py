@@ -2279,6 +2279,14 @@ def test_unmodeled_scoring_jokers_filters_and_masks_fairly() -> None:
         ),
         J("j_ceremonial", "将其售价的两倍 永久添加至这张牌的倍率 （当前为+4倍）"),
         J("j_cavendish", "×3倍率"),
+        J("j_vampire", "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X1.5倍率）"),
+        J("j_flower_pot", "如果计分牌含四种花色 X3倍率"),
+        J("j_seeing_double", "如果计分牌有梅花和其他花色 X2倍率"),
+        J("j_triboulet", "打出的 K 和 Q 各给予X2倍率"),
+        J("j_supernova", "把本牌型本赛局打出次数加到倍率上"),
+        J("j_hologram", "每加一张牌 X0.25倍率（当前为X1.5倍率）"),
+        J("j_steel_joker", "牌组中每张钢铁牌 X0.2倍率（当前为X1倍率）"),
+        J("j_stencil", "每个空的小丑槽位 X1倍率（当前为X2）"),
     ]
     assert unmodeled_scoring_jokers(modeled) == []
 
@@ -2336,14 +2344,7 @@ def test_unmodeled_scoring_jokers_filters_and_masks_fairly() -> None:
     assert unmodeled_scoring_jokers(unknown) == [
         "Misprint",
         "j_bloodstone",
-        "Vampire",
-        "Flower Pot",
-        "Seeing Double",
-        "Hit the Road",
-        "Obelisk",
-        "Campfire",
         "Loyalty Card",
-        "Triboulet",
     ]
     # Driver's License 无论激活（16/16）还是未激活（5/16）都已有确定结论。
     licenses = [
@@ -3074,3 +3075,978 @@ def test_compute_power_hint_selection_estimation_and_performance() -> None:
         )
     average = (time.perf_counter() - start) / 200
     assert average < 0.001, f"power_hint 单次耗时 {average * 1000:.3f}ms"
+
+
+# ---------------------------------------------------------------------------
+# 1 亿会话真实快照回归 + 新增确定性小丑建模
+# ---------------------------------------------------------------------------
+
+
+def _score_snapshot_plays(
+    hand: list[dict[str, Any]],
+    jokers: list[dict[str, Any]],
+    hand_stats: dict[str, tuple[int, int, int, int]],
+    *,
+    hand_levels: dict[str, int],
+) -> tuple[list[BestPlay], list[str]]:
+    base = {
+        name: (float(chips), float(mult))
+        for name, (_lvl, chips, mult, _ptr) in hand_stats.items()
+    }
+    played_this_round = {
+        name: ptr for name, (_lvl, _chips, _mult, ptr) in hand_stats.items()
+    }
+    hand_played_counts = {
+        name: (ptr + 10)
+        for name, (_lvl, _chips, _mult, ptr) in hand_stats.items()
+    }
+    plays = best_plays(
+        hand,
+        hand_levels=hand_levels,
+        jokers=jokers,
+        deck="PLASMA",
+        hand_base_scores=base,
+        played_this_round=played_this_round,
+        hand_played_counts=hand_played_counts,
+        limit=4,
+    )
+    return plays, unmodeled_scoring_jokers(jokers)
+
+
+def test_one_eight_session_score_snapshots_vampire_and_ceremonial() -> None:
+    # step 134: Pair lv8，Boss The Pillar，Vampire 吃掉 K 的多倍/幸运与石头增强后
+    # 石头恢复原牌 2♠ 的 2 筹码；实际结算 14,400。
+    plays_134, unmodeled_134 = _score_snapshot_plays(
+        [
+            C("A", "D"),
+            C("K", "S", enhancement="MULT"),
+            C("K", "H", enhancement="LUCKY"),
+            C("J", "S", enhancement="LUCKY"),
+            C("T", "C"),
+            C("9", "H"),
+            C("8", "D"),
+            C("4", "D", debuff=True),
+            C("2", "S", enhancement="STONE"),
+        ],
+        [
+            J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+15倍率）"),
+            J("j_joker", "+4倍率", edition="FOIL"),
+            J("j_clever", "如果打出的牌中 包含两对 +80筹码"),
+            J(
+                "j_vampire",
+                "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X1倍率）",
+                edition="POLYCHROME",
+            ),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+        ],
+        {
+            "Pair": (8, 115, 9, 0),
+            "Two Pair": (2, 40, 3, 0),
+            "Three of a Kind": (3, 70, 7, 0),
+        },
+        hand_levels={"Pair": 8, "Two Pair": 2, "Three of a Kind": 3},
+    )
+    assert unmodeled_134 == []
+    assert plays_134[0].indices == (1, 2, 8)
+    assert plays_134[0].est == 14400
+
+    # step 212: 两张 Bonus 8，Vampire 当前 X1.6 吃掉两张增强 -> X1.8，
+    # Card Sharp 因本回合已打过 Pair 触发 X3；实际结算 62,500。
+    plays_212, unmodeled_212 = _score_snapshot_plays(
+        [
+            C("A", "C"),
+            C("J", "C"),
+            C("T", "C"),
+            C("9", "H"),
+            C("8", "S", enhancement="BONUS"),
+            C("8", "D", enhancement="BONUS"),
+            C("5", "H"),
+            C("4", "S"),
+        ],
+        [
+            J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+18倍率）", edition="NEGATIVE"),
+            J("j_joker", "+4倍率", edition="FOIL"),
+            J(
+                "j_vampire",
+                "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X1.6倍率）",
+                edition="POLYCHROME",
+            ),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_chaos", "每次商店 1次免费重掷"),
+        ],
+        {
+            "Pair": (11, 160, 12, 1),
+            "Flush": (3, 65, 8, 0),
+            "Full House": (3, 90, 8, 0),
+            "Three of a Kind": (3, 70, 7, 0),
+            "Two Pair": (2, 40, 3, 0),
+        },
+        hand_levels={
+            "Pair": 11,
+            "Flush": 3,
+            "Full House": 3,
+            "Three of a Kind": 3,
+            "Two Pair": 2,
+        },
+    )
+    assert unmodeled_212 == []
+    assert plays_212[0].indices == (4, 5)
+    assert plays_212[0].est == 62500
+
+    # step 275: 两张 Bonus A，Vampire X2.0 -> X2.2；实际结算 34,596。
+    plays_275, unmodeled_275 = _score_snapshot_plays(
+        [
+            C("A", "H", enhancement="BONUS"),
+            C("A", "D", enhancement="BONUS"),
+            C("J", "D"),
+            C("T", "S"),
+            C("5", "S"),
+            C("5", "C"),
+            C("4", "S"),
+            C("4", "D"),
+        ],
+        [
+            J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+21倍率）", edition="NEGATIVE"),
+            J("j_joker", "+4倍率", edition="FOIL"),
+            J(
+                "j_vampire",
+                "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X2倍率）",
+                edition="POLYCHROME",
+            ),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_vagabond", "如果在出牌时 资金少于等于$4 则获得一张塔罗牌"),
+            J(
+                "j_ceremonial",
+                "在选择盲注时 摧毁右侧的小丑牌 并将其售价的两倍 永久添加至这张牌的倍率 （当前为+0倍）",
+                edition="NEGATIVE",
+            ),
+        ],
+        {
+            "Pair": (12, 175, 13, 0),
+            "Flush": (3, 65, 8, 0),
+            "Full House": (3, 90, 8, 0),
+            "Straight": (1, 30, 4, 0),
+            "Three of a Kind": (3, 70, 7, 0),
+            "Two Pair": (2, 40, 3, 0),
+            "High Card": (1, 5, 1, 0),
+        },
+        hand_levels={
+            "Pair": 12,
+            "Flush": 3,
+            "Full House": 3,
+            "Three of a Kind": 3,
+            "Two Pair": 2,
+        },
+    )
+    assert unmodeled_275 == []
+    assert plays_275[0].indices == (0, 1)
+    assert plays_275[0].est == 34596
+
+    # step 319: 双玻璃 A 被 Vampire X2.2 吃成 X2.4 且不再触发玻璃 ×2；
+    # 红蜡封钢铁 7 留手 2 次 + 钢铁 6 留手 1 次，Card Sharp X3；实际 245,025。
+    plays_319, unmodeled_319 = _score_snapshot_plays(
+        [
+            C("A", "C", enhancement="GLASS"),
+            C("A", "C", enhancement="GLASS"),
+            C("Q", "C"),
+            C("T", "C"),
+            C("7", "C", enhancement="STEEL", seal="RED"),
+            C("6", "S"),
+            C("6", "H", enhancement="STEEL"),
+            C("5", "H"),
+        ],
+        [
+            J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+21倍率）", edition="NEGATIVE"),
+            J("j_joker", "+4倍率", edition="FOIL"),
+            J(
+                "j_vampire",
+                "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X2.2倍率）",
+                edition="POLYCHROME",
+            ),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_vagabond", "如果在出牌时 资金少于等于$4 则获得一张塔罗牌"),
+            J(
+                "j_ceremonial",
+                "在选择盲注时 摧毁右侧的小丑牌 并将其售价的两倍 永久添加至这张牌的倍率 （当前为+0倍）",
+                edition="NEGATIVE",
+            ),
+        ],
+        {
+            "Pair": (12, 175, 13, 1),
+            "Flush": (4, 80, 10, 0),
+            "Full House": (3, 90, 8, 0),
+            "Three of a Kind": (3, 70, 7, 0),
+            "Two Pair": (2, 40, 3, 0),
+        },
+        hand_levels={
+            "Pair": 12,
+            "Flush": 4,
+            "Full House": 3,
+            "Three of a Kind": 3,
+            "Two Pair": 2,
+        },
+    )
+    assert unmodeled_319 == []
+    assert plays_319[0].indices == (0, 1)
+    assert plays_319[0].est == 245025
+
+
+def test_vampire_eats_enhancements_before_scoring_and_copy_boundaries() -> None:
+    vampire_effect = (
+        "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 "
+        "并移除卡牌的增强效果 （当前为X1.5倍率）"
+    )
+    glass_pair = [
+        C("A", "S", enhancement="GLASS"),
+        C("A", "H", enhancement="GLASS"),
+    ]
+    with_vampire = evaluate_hand(
+        glass_pair,
+        [0, 1],
+        jokers=[J("j_vampire", vampire_effect)],
+    )
+    # 两张 A 的玻璃增强先被剥离：32 筹码，基础 2 倍率 × (1.5 + 0.2) = 2.4。
+    assert with_vampire.est == round(32 * 2 * 1.7)
+    without_vampire = evaluate_hand(glass_pair, [0, 1])
+    assert without_vampire.est == 32 * 2 * 4
+    assert with_vampire.glass_used == 0
+
+    # Bonus / Mult / Stone：增强效果全部不再触发，Stone 恢复原本 2♠ 的 2 筹码。
+    mixed = [
+        C("K", "S", enhancement="BONUS"),
+        C("K", "H", enhancement="MULT"),
+        C("2", "S", enhancement="STONE"),
+    ]
+    mixed_eval = evaluate_hand(
+        mixed,
+        [0, 1, 2],
+        jokers=[J("j_vampire", "（当前为X1倍率）")],
+    )
+    # 基础 10 筹码+2 倍率；K/K=20 + 石头恢复 2 = 32 筹码；剥离 3 张 -> X1.3。
+    assert mixed_eval.est == round(32 * 2 * 1.3)
+
+    # Blueprint 复制当前 Vampire 的 x_mult，但只有真实 Vampire 吃增强并成长。
+    copied = evaluate_hand(
+        glass_pair,
+        [0, 1],
+        jokers=[
+            J("j_blueprint", "复制右侧小丑牌的能力"),
+            J("j_vampire", vampire_effect),
+        ],
+    )
+    assert copied.est == round(32 * 2 * 1.7 * 1.7)
+
+    # 两张真实 Vampire：只有最左侧第一张吃到增强，第二张保持当前 X2.0。
+    doubled = evaluate_hand(
+        glass_pair,
+        [0, 1],
+        jokers=[
+            J("j_vampire", vampire_effect),
+            J("j_vampire", "（当前为X2倍率）"),
+        ],
+    )
+    assert doubled.est == round(32 * 2 * 1.7 * 2.0)
+
+    # debuff 的 Vampire 不触发剥离；红蜡封只增加触发次数，不会重复吃增强。
+    debuffed = evaluate_hand(
+        glass_pair,
+        [0, 1],
+        jokers=[J("j_vampire", vampire_effect, debuff=True)],
+    )
+    assert debuffed.est == 32 * 2 * 4
+    red_seal = evaluate_hand(
+        [
+            C("A", "S", enhancement="GLASS", seal="RED"),
+            C("A", "H", enhancement="BONUS"),
+        ],
+        [0, 1],
+        jokers=[J("j_vampire", "（当前为X1倍率）")],
+    )
+    # 红蜡封让第一张 A 的筹码触发两次，但 Vampire 仍只剥离一次、只计 2 张增强。
+    assert red_seal.est == round(43 * 2 * 1.2)
+
+
+@pytest.mark.parametrize(
+    "enhancement",
+    ["BONUS", "MULT", "WILD", "GLASS", "STEEL", "GOLD", "LUCKY"],
+)
+def test_vampire_strips_every_scoring_enhancement_type(
+    enhancement: str,
+) -> None:
+    hand = [
+        C("5", "S", enhancement=enhancement),
+        C("5", "H"),
+    ]
+    evaluation = evaluate_hand(
+        hand,
+        [0, 1],
+        jokers=[J("j_vampire", "每打出一张计分的增强卡牌 获得X0.1倍率 （当前为X1倍率）")],
+    )
+    # 只剥离 1 张增强 -> X1.1；5 对筹码 10+5+5=20，倍率 2×1.1=2.2。
+    assert evaluation.est == 44
+    assert evaluation.glass_used == 0
+    assert unmodeled_scoring_jokers(
+        [J("j_vampire", "（当前为X1倍率）")]
+    ) == []
+
+
+def test_baron_and_shoot_the_moon_respect_red_seal_held_retrigger() -> None:
+    pair_nines = [
+        C("9", "S"),
+        C("9", "H"),
+        C("K", "C", seal="RED"),
+        C("K", "D"),
+    ]
+    baron = evaluate_hand(
+        pair_nines,
+        [0, 1],
+        jokers=[J("j_baron", "每张留手 K 给 ×1.5 倍率")],
+    )
+    # 28 筹码；两张留手 K 中红蜡封触发 2 次、另一张 1 次，共 ×1.5³。
+    assert baron.est == round(28 * 2 * (1.5 ** 3))
+
+    pair_tens = [
+        C("T", "S"),
+        C("T", "H"),
+        C("Q", "C", seal="RED"),
+        C("Q", "D"),
+    ]
+    moon = evaluate_hand(
+        pair_tens,
+        [0, 1],
+        jokers=[J("j_shoot_the_moon", "每张留手 Q 给 +13 倍率")],
+    )
+    # 10+10+10=30 筹码；基础 2 倍率，红蜡封 Q 触发 2 次 + 另一 Q 1 次 = +39。
+    assert moon.est == 30 * (2 + 39)
+
+
+def test_new_deterministic_jokers_flower_pot_seeing_double_triboulet_supernova() -> None:
+    # Flower Pot：四种花色各至少一张计分牌 ×3；缺一门不触发；Wild 可补缺。
+    four_suits = [
+        C("A", "S"),
+        C("K", "H"),
+        C("Q", "C"),
+        C("J", "D"),
+        C("T", "S"),
+    ]
+    flower = J("j_flower_pot", "如果计分牌含四种花色 X3倍率")
+    no_heart = [
+        C("A", "S"),
+        C("K", "C"),
+        C("Q", "D"),
+        C("J", "S"),
+        C("T", "C"),
+    ]
+    base_four = evaluate_hand(four_suits, [0, 1, 2, 3, 4])
+    with_flower = evaluate_hand(four_suits, [0, 1, 2, 3, 4], jokers=[flower])
+    assert with_flower.est == base_four.est * 3
+    base_missing = evaluate_hand(no_heart, [0, 1, 2, 3])
+    assert evaluate_hand(
+        no_heart, [0, 1, 2, 3], jokers=[flower]
+    ).est == base_missing.est
+    with_wild = [
+        C("A", "S"),
+        C("K", "H"),
+        C("Q", "C"),
+        C("J", "S"),
+        C("T", "S", enhancement="WILD"),
+    ]
+    assert evaluate_hand(
+        with_wild, [0, 1, 2, 3, 4], jokers=[flower]
+    ).est > evaluate_hand(with_wild, [0, 1, 2, 3, 4]).est
+
+    # Seeing Double：一张计分梅花 + 任一其它花色 ×2；只有梅花不触发。
+    saw = J("j_seeing_double", "如果计分牌有梅花和其他花色 X2倍率")
+    club_spade = [C("5", "C"), C("5", "S")]
+    assert evaluate_hand(club_spade, [0, 1], jokers=[saw]).est == (
+        evaluate_hand(club_spade, [0, 1]).est * 2
+    )
+    only_club = [C("5", "C"), C("5", "C")]
+    assert evaluate_hand(only_club, [0, 1], jokers=[saw]).est == (
+        evaluate_hand(only_club, [0, 1]).est
+    )
+
+    # Triboulet：每张计分 K/Q 触发 ×2；红蜡封与 Hanging Chad 重触发会重复乘。
+    trib = J("j_triboulet", "打出的 K 和 Q 各给予X2倍率")
+    pair_queens = evaluate_hand([C("Q", "S"), C("Q", "H")], [0, 1], jokers=[trib])
+    assert pair_queens.est == round(30 * 2 * 2 * 2)
+    chad = evaluate_hand(
+        [C("Q", "S", seal="RED"), C("Q", "H")],
+        [0, 1],
+        jokers=[trib, J("j_hanging_chad", "重触发第一张计分牌 2 次")],
+    )
+    # 第一张 Q：红蜡封 +1 触发、Hanging Chad +2 触发 => 4 次；第二张 1 次，合计 5 次 ×2。
+    # 红蜡封额外触发第一张 Q 的筹码，5 次触发共 5×10 + 基础 10 = 60 筹码。
+    assert chad.est == round(60 * 2 * (2 ** 5))
+
+    # Supernova：加上该牌型本赛局总打出次数；无总次数时回退本回合次数。
+    supernova = J("j_supernova", "把本牌型本赛局打出次数加到倍率上")
+    assert evaluate_hand(
+        [C("5", "S")],
+        [0],
+        jokers=[supernova],
+        hand_played_counts={"High Card": 4},
+    ).est == (5 + 5) * (1 + 4)
+    assert evaluate_hand(
+        [C("5", "S")],
+        [0],
+        jokers=[supernova],
+        played_this_round={"High Card": 2},
+    ).est == (5 + 5) * (1 + 2)
+
+
+@pytest.mark.parametrize(
+    ("key", "effect", "expected"),
+    [
+        ("j_hologram", "每加一张牌 X0.25倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_constellation", "每张星球 X0.1倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_lucky_cat", "每次幸运触发 X0.25倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_glass", "每碎一张玻璃 X0.75倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_caino", "每毁一张人头 X1倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_yorick", "每弃23张牌 X1倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_campfire", "每卖一张牌 X0.25倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_hit_the_road", "每弃一张J X0.5倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_obelisk", "每连续打出 X0.2倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_throwback", "每跳过一个盲注 X0.25倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_madness", "每次选盲 X0.5倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_steel_joker", "每张钢铁牌 X0.2倍率（当前为X1.5倍率）", 14 * 1.5),
+        ("j_stencil", "每个空槽位 X1倍率（当前为X2倍率）", 14 * 2),
+        ("j_stone", "每张石头牌 +25筹码（当前为+25筹码）", (14 + 25)),
+        ("j_ceremonial", "永久倍率（当前为+4倍）", 14 * (1 + 4)),
+        ("j_bull", "每$1 +2筹码（当前为+60筹码）", (14 + 60)),
+        (
+            "j_bootstraps",
+            "每$5 +2倍率（当前为+14倍率）",
+            14 * (1 + 14),
+        ),
+        (
+            "j_swashbuckler",
+            "将其他小丑售价加入倍率（当前为+9倍）",
+            14 * (1 + 9),
+        ),
+        ("j_erosion", "每少一张牌 +4倍率（当前为+12倍率）", 14 * (1 + 12)),
+        (
+            "j_fortune_teller",
+            "每张塔罗 +1倍率（当前为+7倍率）",
+            14 * (1 + 7),
+        ),
+        ("j_square", "4张牌 +4筹码（当前为+20筹码）", (14 + 20)),
+        ("j_runner", "顺子 +15筹码（当前为+30筹码）", (14 + 30)),
+        ("j_castle", "弃牌 +3筹码（当前为+21筹码）", (14 + 21)),
+        ("j_wee", "每张2 +8筹码（当前为+24筹码）", (14 + 24)),
+        ("j_red_card", "每跳卡包 +3倍率（当前为+9倍率）", 14 * (1 + 9)),
+        ("j_flash", "每次重掷 +2倍率（当前为+10倍率）", 14 * (1 + 10)),
+        ("j_green_joker", "出牌+1 弃牌-1（当前为+5倍率）", 14 * (1 + 5)),
+        ("j_ride_the_bus", "连续无脸 +1倍率（当前为+8倍率）", 14 * (1 + 8)),
+        ("j_trousers", "两对 +2倍率（当前为+8倍率）", 14 * (1 + 8)),
+    ],
+)
+def test_deterministic_current_value_and_scaling_xmult_jokers(
+    key: str, effect: str, expected: float
+) -> None:
+    high_card = [C("9", "S")]
+    evaluation = evaluate_hand(high_card, [0], jokers=[J(key, effect)])
+    assert evaluation.est == int(round(expected))
+    assert unmodeled_scoring_jokers([J(key, effect)]) == []
+
+
+def test_ceremonial_dagger_zero_current_and_steel_stone_zero_are_modeled() -> None:
+    high_card = [C("9", "S")]
+    for key, effect in (
+        ("j_ceremonial", "（当前为+0倍）"),
+        ("j_stone", "每张石头 +25筹码（当前为+0筹码）"),
+        ("j_steel_joker", "每张钢铁 X0.2倍率（当前为X1倍率）"),
+        ("j_stencil", "每个空槽位 X1倍率（当前为X0）"),
+        ("j_hit_the_road", "每弃J X0.5倍率（当前为X1倍率）"),
+    ):
+        assert unmodeled_scoring_jokers([J(key, effect)]) == []
+        assert evaluate_hand(high_card, [0], jokers=[J(key, effect)]).est == 14
+
+
+# ---------------------------------------------------------------------------
+# draw_hints：后期留手倍率引擎 / 五条路线 / 1 亿会话回放
+# ---------------------------------------------------------------------------
+
+
+def test_compute_draw_hints_steel_hold_gain_and_face_pair_chase() -> None:
+    hand = [
+        C("K", "S"),
+        C("9", "H"),
+        C("9", "S"),
+        C("7", "C", enhancement="STEEL", seal="RED"),
+        C("2", "S"),
+        C("3", "H"),
+        C("4", "C"),
+        C("5", "D"),
+    ]
+    deck = (
+        [
+            C("K", "H"),
+            C("K", "D"),
+            C("K", "C"),
+            C("7", "D", enhancement="STEEL"),
+            C("7", "S", enhancement="STEEL"),
+        ]
+        + [C(rank, suit) for rank, suit in [
+            ("2", "C"), ("2", "D"), ("3", "S"), ("4", "D"), ("5", "S"),
+            ("6", "H"), ("6", "C"), ("6", "D"), ("8", "S"), ("8", "H"),
+            ("8", "D"), ("8", "C"), ("T", "S"), ("T", "H"), ("T", "D"),
+        ]]
+    )
+    pair_chase = compute_draw_hints(
+        hand,
+        deck,
+        hand_levels={"Pair": 8},
+        jokers=[
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+        ],
+        discards_left=2,
+        current_best_est=0,
+    )
+    pair_k = next(
+        hint for hint in pair_chase if hint.target == "Pair(K)"
+    )
+    assert pair_k.discard == (1, 4, 5, 6, 7)
+    assert pair_k.outs == "K×3张"
+    assert pair_k.hit_pct == round(
+        (1 - math.comb(17, 5) / math.comb(20, 5)) * 100
+    )
+    assert pair_k.est_if_hit > 0
+
+    steel_hand = [
+        C("9", "S"),
+        C("9", "H"),
+        C("K", "S"),
+        C("7", "C", enhancement="STEEL", seal="RED"),
+        C("2", "S"),
+        C("3", "H"),
+        C("4", "C"),
+        C("5", "D"),
+    ]
+    steel_hints = compute_draw_hints(
+        steel_hand,
+        deck,
+        hand_levels={"Pair": 8},
+        jokers=[
+            J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+            J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+        ],
+        discards_left=2,
+        current_best_est=0,
+    )
+    steel = next(
+        hint for hint in steel_hints if hint.target == "Steel留手"
+    )
+    assert set(steel.discard) == {2, 4, 5, 6, 7}
+    assert steel.outs == "Steel×2张"
+    assert steel.hit_pct == round(
+        (1 - math.comb(18, 5) / math.comb(20, 5)) * 100
+    )
+    assert steel.est_if_hit > pair_k.est_if_hit * 0
+
+
+def test_draw_hints_baron_and_shoot_moon_hold_routes() -> None:
+    hand = [
+        C("9", "S"),
+        C("9", "H"),
+        C("K", "S"),
+        C("Q", "D"),
+        C("2", "C"),
+        C("3", "D"),
+        C("4", "S"),
+        C("5", "H"),
+    ]
+    deck = [
+        C("K", "H"),
+        C("K", "D"),
+        C("Q", "S"),
+        C("Q", "H"),
+        C("Q", "C"),
+        C("6", "S"),
+        C("7", "C"),
+        C("8", "D"),
+        C("T", "S"),
+        C("J", "C"),
+    ]
+    baron_hints = compute_draw_hints(
+        hand,
+        deck,
+        jokers=[J("j_baron", "每张留手 K 给 ×1.5 倍率")],
+        discards_left=2,
+        current_best_est=0,
+    )
+    baron = next(
+        hint for hint in baron_hints if hint.target == "K留手(Baron)"
+    )
+    assert baron.outs == "K×2张"
+    assert baron.est_if_hit > 0
+    assert baron.hit_pct >= 15
+
+    moon_hints = compute_draw_hints(
+        hand,
+        deck,
+        jokers=[
+            J(
+                "j_shoot_the_moon",
+                "每张留手 Q 给 +13 倍率",
+            )
+        ],
+        discards_left=2,
+        current_best_est=0,
+    )
+    moon = next(
+        hint
+        for hint in moon_hints
+        if hint.target == "Q留手(Shoot the Moon)"
+    )
+    assert moon.outs == "Q×3张"
+    assert moon.est_if_hit > 0
+    assert moon.hit_pct == round(
+        (1 - math.comb(7, len(moon.discard)) / math.comb(10, len(moon.discard)))
+        * 100
+    )
+
+
+def test_draw_hints_low_full_house_does_not_block_hold_engine_candidates() -> None:
+    # 999+33 碰巧成葫芦，但留钢铁 + 人头单牌追 K 对明显更高期望。
+    hand = [
+        C("9", "S"),
+        C("9", "H"),
+        C("9", "C"),
+        C("3", "S"),
+        C("3", "H"),
+        C("K", "D"),
+        C("7", "C", enhancement="STEEL", seal="RED"),
+        C("2", "D"),
+    ]
+    deck = (
+        [
+            C("K", "H"),
+            C("K", "S"),
+            C("K", "C"),
+            C("7", "D", enhancement="STEEL"),
+        ]
+        + [C(rank, "S") for rank in ["2", "4", "5", "6", "8", "T", "J", "Q", "A"]]
+    )
+    jokers = [
+        J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+        J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+    ]
+    current_plays = best_plays(
+        hand,
+        hand_levels={"Pair": 8, "Full House": 3},
+        jokers=jokers,
+        discards_left=2,
+        limit=4,
+    )
+    current_best = max(play.est for play in current_plays)
+    hints = compute_draw_hints(
+        hand,
+        deck,
+        hand_levels={"Pair": 8, "Full House": 3},
+        jokers=jokers,
+        discards_left=2,
+        current_best_est=current_best,
+    )
+    assert hints
+    assert any(
+        hint.target in {"Pair(K)", "Steel留手"}
+        and hint.est_if_hit > current_best
+        for hint in hints
+    )
+
+
+def test_draw_hints_five_of_a_kind_and_flush_five_routes() -> None:
+    hand = [
+        C("A", "S"),
+        C("A", "H"),
+        C("A", "C"),
+        C("A", "D"),
+        C("7", "S"),
+        C("8", "H"),
+        C("9", "C"),
+        C("2", "D"),
+    ]
+    small_deck = [C("A", "S")] + [
+        C(rank, "S") for rank in ["2", "3", "4", "5", "6"]
+    ]
+    hints = compute_draw_hints(
+        hand,
+        small_deck,
+        discards_left=2,
+        current_best_est=0,
+    )
+    five_kind = next(
+        hint for hint in hints if hint.target == "Five of a Kind"
+    )
+    assert five_kind.outs == "A×1张"
+    assert five_kind.hit_pct == round(
+        (1 - math.comb(5, 4) / math.comb(6, 4)) * 100
+    )
+    assert five_kind.est_if_hit > 0
+
+    flush_five_hand = [
+        C("A", "S"),
+        C("A", "S"),
+        C("A", "S"),
+        C("A", "S"),
+        C("7", "H"),
+        C("8", "H"),
+        C("9", "C"),
+        C("2", "D"),
+    ]
+    flush_deck = [C("A", "S")] + [
+        C(rank, "H") for rank in ["2", "3", "4", "5", "6"]
+    ]
+    flush_hints = compute_draw_hints(
+        flush_five_hand,
+        flush_deck,
+        discards_left=2,
+        current_best_est=0,
+    )
+    flush_five = next(
+        hint for hint in flush_hints if hint.target == "Flush Five"
+    )
+    assert flush_five.outs == "A黑桃×1张"
+    assert flush_five.est_if_hit > 0
+    assert flush_five.hit_pct == round(
+        (1 - math.comb(5, 4) / math.comb(6, 4)) * 100
+    )
+
+    # 3 张同点数 + 牌堆 2 张：需要一次抽中 2 张才能成五条。
+    three_hand = [
+        C("A", "S"),
+        C("A", "H"),
+        C("A", "C"),
+        C("7", "S"),
+        C("8", "H"),
+        C("9", "C"),
+        C("2", "D"),
+        C("3", "H"),
+    ]
+    two_ace_deck = [C("A", "D"), C("A", "S")] + [
+        C(rank, "C") for rank in ["4", "5", "6", "T", "J", "Q", "K"]
+    ]
+    three_hints = compute_draw_hints(
+        three_hand,
+        two_ace_deck,
+        discards_left=2,
+        current_best_est=0,
+    )
+    three_five = next(
+        hint for hint in three_hints if hint.target == "Five of a Kind"
+    )
+    assert three_five.outs == "A×2张"
+    assert three_five.hit_pct == round(
+        (1 - (math.comb(7, 5) + 2 * math.comb(7, 4)) / math.comb(9, 5))
+        * 100
+    )
+    assert three_five.est_if_hit > 0
+
+
+def _session_deck_from_summary(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    ranks = [
+        rank
+        for rank, count in summary["ranks"].items()
+        for _ in range(count)
+    ]
+    suits = [
+        suit
+        for suit, count in summary["suits"].items()
+        for _ in range(count)
+    ]
+    cards = [
+        C(rank, suit)
+        for rank, suit in zip(ranks, suits)
+    ]
+    steel_count = summary.get("special", {}).get("steel", 0)
+    for index in range(min(steel_count, len(cards))):
+        cards[index]["enhancement"] = "STEEL"
+    return cards
+
+
+@pytest.mark.parametrize(
+    ("step", "hand", "stats", "summary", "expected_targets"),
+    [
+        (
+            280,
+            [
+                C("9", "S"),
+                C("9", "H"),
+                C("7", "C", enhancement="STEEL", seal="RED"),
+                C("5", "C"),
+                C("4", "S"),
+                C("4", "S"),
+                C("3", "S"),
+                C("2", "H"),
+            ],
+            {
+                "Pair": (12, 175, 13, 3),
+                "Flush": (3, 65, 8, 0),
+                "Full House": (3, 90, 8, 0),
+                "Three of a Kind": (3, 70, 7, 0),
+                "Two Pair": (2, 40, 3, 0),
+                "Straight": (1, 30, 4, 0),
+                "High Card": (1, 5, 1, 0),
+            },
+            {
+                "suits": {"S": 12, "H": 10, "C": 15, "D": 4},
+                "ranks": {
+                    "2": 5, "3": 2, "4": 2, "5": 1, "6": 3, "7": 4,
+                    "8": 2, "9": 5, "A": 3, "K": 5, "Q": 4, "J": 3, "T": 2,
+                },
+                "special": {"steel": 3},
+            },
+            {"Steel留手"},
+        ),
+        (
+            282,
+            [
+                C("K", "S"),
+                C("9", "S"),
+                C("9", "S"),
+                C("9", "H"),
+                C("8", "C"),
+                C("7", "C", enhancement="STEEL", seal="RED"),
+                C("3", "S"),
+                C("3", "H"),
+            ],
+            {
+                "Pair": (12, 175, 13, 3),
+                "Flush": (3, 65, 8, 0),
+                "Full House": (3, 90, 8, 0),
+                "Three of a Kind": (3, 70, 7, 0),
+                "Two Pair": (2, 40, 3, 0),
+                "Straight": (1, 30, 4, 0),
+                "High Card": (1, 5, 1, 0),
+            },
+            {
+                "suits": {"S": 9, "H": 9, "C": 14, "D": 4},
+                "ranks": {
+                    "2": 5, "4": 2, "5": 1, "6": 3, "7": 4, "8": 1,
+                    "9": 4, "A": 3, "K": 4, "Q": 4, "J": 3, "T": 2,
+                },
+                "special": {"steel": 3},
+            },
+            {"Pair(K)", "Steel留手"},
+        ),
+        (
+            315,
+            [
+                C("K", "C"),
+                C("Q", "H"),
+                C("T", "H"),
+                C("7", "C", enhancement="STEEL", seal="RED"),
+                C("6", "H", enhancement="STEEL"),
+                C("6", "H"),
+                C("5", "D"),
+                C("2", "C", enhancement="STONE"),
+            ],
+            {
+                "Pair": (12, 175, 13, 0),
+                "Flush": (4, 80, 10, 0),
+                "Full House": (3, 90, 8, 0),
+                "Three of a Kind": (3, 70, 7, 0),
+                "Two Pair": (2, 40, 3, 0),
+            },
+            {
+                "suits": {"S": 20, "H": 9, "C": 15, "D": 6},
+                "ranks": {
+                    "2": 5, "3": 3, "4": 6, "5": 4, "6": 2, "7": 4,
+                    "8": 2, "9": 6, "A": 4, "K": 4, "Q": 3, "J": 6, "T": 1,
+                },
+                "special": {"steel": 2},
+            },
+            {"Pair(K/Q)", "Steel留手"},
+        ),
+    ],
+)
+def test_one_eight_session_late_game_draw_hints_replay(
+    step: int,
+    hand: list[dict[str, Any]],
+    stats: dict[str, tuple[int, int, int, int]],
+    summary: dict[str, Any],
+    expected_targets: set[str],
+) -> None:
+    deck = _session_deck_from_summary(summary)
+    jokers = [
+        J("j_abstract", "每有一张小丑牌 +3倍率 （当前为+21倍率）", edition="NEGATIVE"),
+        J("j_joker", "+4倍率", edition="FOIL"),
+        J(
+            "j_vampire",
+            "每打出一张计分的增强卡牌 这张小丑牌获得X0.1倍率 并移除卡牌的增强效果 （当前为X2.2倍率）",
+            edition="POLYCHROME",
+        ),
+        J("j_card_sharp", "如果打出的牌型已经 在本回合打出过 则X3倍率"),
+        J("j_photograph", "打出的第一张人头牌 在计分时 会给予X2倍率"),
+        J("j_vagabond", "如果在出牌时 资金少于等于$4 则获得一张塔罗牌"),
+        J(
+            "j_ceremonial",
+            "在选择盲注时 摧毁右侧的小丑牌 并将其售价的两倍 永久添加至这张牌的倍率 （当前为+0倍）",
+            edition="NEGATIVE",
+        ),
+    ]
+    base = {
+        name: (float(chips), float(mult))
+        for name, (_level, chips, mult, _ptr) in stats.items()
+    }
+    played_this_round = {
+        name: ptr for name, (_level, _chips, _mult, ptr) in stats.items()
+    }
+    levels = {name: level for name, (level, *_rest) in stats.items()}
+    current_plays = best_plays(
+        hand,
+        hand_levels=levels,
+        jokers=jokers,
+        deck="PLASMA",
+        hand_base_scores=base,
+        played_this_round=played_this_round,
+        limit=4,
+    )
+    current_best = max(play.est for play in current_plays)
+    start = time.perf_counter()
+    hints = compute_draw_hints(
+        hand,
+        deck,
+        hand_levels=levels,
+        jokers=jokers,
+        deck="PLASMA",
+        discards_left=2,
+        deck_size=len(deck),
+        hand_base_scores=base,
+        played_this_round=played_this_round,
+        current_best_est=current_best,
+        limit=3,
+    )
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.005, f"step {step} draw_hints {elapsed * 1000:.3f}ms"
+    assert hints
+    assert expected_targets <= {hint.target for hint in hints}
+    for hint in hints:
+        assert hint.est_if_hit > current_best
+        assert hint.hit_pct >= 15
+    if step == 280:
+        steel = next(h for h in hints if h.target == "Steel留手")
+        assert steel.discard == (3, 4, 5, 6, 7)
+        assert steel.outs == "Steel×3张"
+        assert steel.hit_pct == 33
+        assert steel.est_if_hit == 213444
+    elif step == 282:
+        pair_k = next(h for h in hints if h.target == "Pair(K)")
+        assert pair_k.discard == (1, 2, 4, 6, 7)
+        assert pair_k.hit_pct == 47
+        assert pair_k.est_if_hit == 286225
+        steel = next(h for h in hints if h.target == "Steel留手")
+        assert steel.discard == (0, 3, 4, 6, 7)
+        assert steel.hit_pct == 37
+        assert steel.est_if_hit == 213444
+    elif step == 315:
+        pair_kq = next(h for h in hints if h.target == "Pair(K/Q)")
+        assert pair_kq.discard == (2, 5, 6, 7)
+        assert pair_kq.outs == "K/Q×7张"
+        assert pair_kq.hit_pct == 46
+        assert pair_kq.est_if_hit == 94864

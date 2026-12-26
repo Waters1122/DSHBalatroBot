@@ -74,10 +74,10 @@ START_STAKE_ENUMS = (
 )
 THOUGHT_FIELD_DESCRIPTION = (
     "请每次必传：1-2句自然口语中文（20-45字），像玩家边打牌边跟朋友吐槽/解说；"
-    "允许自然使用阿拉伯数字（如 300分、10和4、25块、底注8）和游戏常用英文词"
-    "（如 Boss、DNA、Tag、J/Q/K/A），不要把 Boss 硬翻成“首领”或把数字全写汉字；"
-    "仍严禁出现 D_Q/S_T/C_A/j_xxx 等牌面代码、大段英文小丑名（如 Crafty/Blueprint/FOIL）、"
-    "加号连写公式（+80+55）或精确零头算账，"
+    "允许自然使用阿拉伯数字（如 300分、10和4、25块、底注8）和游戏里常用的英文词"
+    "（如 Boss、Ante、Tag、Reroll、Steel、Glass、Blueprint、DNA、Buff 与常见小丑名、"
+    "J/Q/K/A），无需硬翻成中文或把数字全写汉字；"
+    "仍严禁出现 D_Q/S_T/C_A/j_xxx 等牌面代码、长算式堆砌（如 +80+55）或精确零头算账，"
     "直接说“几张杂牌/红桃同花/凑齐了大概四千分”。"
 )
 ThoughtText = Annotated[

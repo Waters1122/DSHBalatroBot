@@ -1041,6 +1041,10 @@ class StateView(BaseModel):
                 name: info.played_this_round
                 for name, info in raw.hands.items()
             }
+            hand_played_counts = {
+                name: info.played
+                for name, info in raw.hands.items()
+            }
             evaluations = compute_best_plays(
                 hand_views,
                 hand_levels=hand_levels,
@@ -1055,6 +1059,7 @@ class StateView(BaseModel):
                 ),
                 hand_base_scores=hand_base_scores,
                 played_this_round=played_this_round,
+                hand_played_counts=hand_played_counts,
                 limit=4,
             )
             best_play_views = [
@@ -1091,6 +1096,7 @@ class StateView(BaseModel):
                     deck_size=raw.cards.count,
                     hand_base_scores=hand_base_scores,
                     played_this_round=played_this_round,
+                    hand_played_counts=hand_played_counts,
                     current_best_est=max(
                         (play.est for play in best_play_views),
                         default=0,
