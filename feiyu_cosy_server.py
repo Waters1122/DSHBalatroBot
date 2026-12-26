@@ -20,6 +20,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid as uuid_module
@@ -29,6 +30,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import urlparse
+
+from balatro_runtime import configure_runtime_environment, resolve_runtime_dir
 
 try:  # optional at import time for lightweight unit tests
     import numpy as _np
@@ -61,11 +64,32 @@ class RequestAborted(Exception):
 
 
 def _log(message: str) -> None:
-    print(
-        f"{SERVER_LOG_PREFIX} {time.strftime('%H:%M:%S')} {message}",
-        file=sys.stderr,
-        flush=True,
-    )
+    line = f"{SERVER_LOG_PREFIX} {time.strftime('%H:%M:%S')} {message}"
+    stream = sys.stderr
+    if stream is not None:
+        try:
+            print(line, file=stream, flush=True)
+            return
+        except Exception:
+            pass
+    try:
+        path = resolve_runtime_dir() / "feiyu_cosy_server.log"
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except Exception:
+        pass
+
+
+def configure_server_runtime_environment(
+    environ: Any | None = None,
+) -> dict[str, str]:
+    """在 import torch/cosyvoice 之前把临时与缓存目录切到工作区运行目录。"""
+
+    try:
+        return configure_runtime_environment(environ, repo_root=PROJECT_ROOT)
+    except Exception as exc:  # noqa: BLE001
+        _log(f"configure runtime environment failed: {exc}")
+        return {}
 
 
 def _parse_env_float(name: str, default: float) -> float:
@@ -353,19 +377,38 @@ class CosyVoiceEngine:
 
     # -- lazy runtime setup -------------------------------------------------
     def _setup_paths(self) -> tuple[Path, Path]:
-        cosy_root = COSY_ROOT
-        cache_root = cosy_root / ".cache"
-        (cache_root / "huggingface").mkdir(parents=True, exist_ok=True)
-        (cache_root / "modelscope").mkdir(parents=True, exist_ok=True)
+        runtime_info = configure_server_runtime_environment()
+        cache_root = Path(runtime_info.get("cache_dir") or ".")
+        for directory in (
+            runtime_info.get("HF_HOME"),
+            runtime_info.get("HUGGINGFACE_HUB_CACHE"),
+            runtime_info.get("MODELSCOPE_CACHE"),
+            runtime_info.get("TORCH_HOME"),
+            runtime_info.get("TORCHINDUCTOR_CACHE_DIR"),
+        ):
+            if directory:
+                try:
+                    Path(directory).mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    pass
         os.environ.update(
             HF_HUB_OFFLINE="1",
             TRANSFORMERS_OFFLINE="1",
             PYTHONDONTWRITEBYTECODE="1",
             OMP_NUM_THREADS="4",
             TOKENIZERS_PARALLELISM="false",
-            HF_HOME=str(cache_root / "huggingface"),
-            MODELSCOPE_CACHE=str(cache_root / "modelscope"),
-            XDG_CACHE_HOME=str(cache_root),
+            HF_HOME=runtime_info.get("HF_HOME", str(cache_root / "huggingface")),
+            HUGGINGFACE_HUB_CACHE=runtime_info.get(
+                "HUGGINGFACE_HUB_CACHE", str(cache_root / "huggingface" / "hub")
+            ),
+            MODELSCOPE_CACHE=runtime_info.get(
+                "MODELSCOPE_CACHE", str(cache_root / "modelscope")
+            ),
+            XDG_CACHE_HOME=runtime_info.get("XDG_CACHE_HOME", str(cache_root)),
+            TORCH_HOME=runtime_info.get("TORCH_HOME", str(cache_root / "torch")),
+            TORCHINDUCTOR_CACHE_DIR=runtime_info.get(
+                "TORCHINDUCTOR_CACHE_DIR", str(cache_root / "torchinductor")
+            ),
         )
         repo = Path(self.settings.cosyvoice_repo).expanduser() if self.settings.cosyvoice_repo else DEFAULT_COSYVOICE_REPO
         model_dir = Path(self.settings.model_dir).expanduser() if self.settings.model_dir else DEFAULT_MODEL_DIR
@@ -1255,38 +1298,112 @@ class _CosyRequestHandler(BaseHTTPRequestHandler):
 
 class SingleInstanceLock:
     def __init__(self, path: Path):
+        self.requested_path = Path(path)
         self.path = Path(path)
         self._file: Any | None = None
+        self.fallback_used = False
+        self.degraded = False
+
+    def _candidate_paths(self) -> list[Path]:
+        candidates: list[Path] = [self.requested_path]
+        try:
+            candidates.append(resolve_runtime_dir() / "feiyu_cosy_server.lock")
+        except Exception:  # noqa: BLE001
+            pass
+        local_base = (
+            os.environ.get("LOCALAPPDATA", "").strip()
+            or os.environ.get("APPDATA", "").strip()
+        )
+        if local_base:
+            candidates.append(
+                Path(local_base) / "BalatroBot" / "feiyu_cosy_server.lock"
+            )
+        try:
+            temp_base = Path(tempfile.gettempdir())
+            candidates.append(temp_base / "BalatroBot" / "feiyu_cosy_server.lock")
+            candidates.append(temp_base / "feiyu_cosy_server.lock")
+        except Exception:  # noqa: BLE001
+            pass
+        unique: list[Path] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            key = str(candidate)
+            if key not in seen:
+                seen.add(key)
+                unique.append(candidate)
+        return unique
+
+    @staticmethod
+    def _lock_stream(stream: Any) -> None:
+        stream.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            if stream.read(1) == b"":
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            if stream.read(1) == b"":
+                stream.write(b"0")
+                stream.flush()
+            stream.seek(0)
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def acquire(self) -> bool:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        stream = self.path.open("a+b")
-        try:
-            stream.seek(0)
-            if os.name == "nt":
-                import msvcrt
-
-                if stream.read(1) == b"":
-                    stream.write(b"0")
-                    stream.flush()
+        unwritable: list[tuple[Path, OSError]] = []
+        for index, candidate in enumerate(self._candidate_paths()):
+            stream: Any | None = None
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                stream = candidate.open("a+b")
+            except OSError as exc:
+                unwritable.append((candidate, exc))
+                if index == 0:
+                    _log(
+                        f"lock path {candidate} unwritable ({type(exc).__name__}: {exc}); "
+                        "trying fallback lock path"
+                    )
+                continue
+            try:
+                self._lock_stream(stream)
+            except OSError:
+                # 文件可写但锁已被占用：说明已有实例在运行，不再尝试其它路径。
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                return False
+            try:
                 stream.seek(0)
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                if stream.read(1) == b"":
-                    stream.write(b"0")
-                    stream.flush()
-                stream.seek(0)
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            stream.close()
-            return False
-        stream.seek(0)
-        stream.truncate()
-        stream.write(str(os.getpid()).encode("ascii"))
-        stream.flush()
-        self._file = stream
+                stream.truncate()
+                stream.write(str(os.getpid()).encode("ascii"))
+                stream.flush()
+            except OSError as exc:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+                unwritable.append((candidate, exc))
+                continue
+            self.path = candidate
+            self._file = stream
+            self.fallback_used = index > 0
+            if index > 0:
+                first_error = unwritable[0][1] if unwritable else "permission denied"
+                _log(
+                    f"using fallback lock path {candidate} "
+                    f"(requested {self.requested_path}: {first_error})"
+                )
+            return True
+        self.degraded = True
+        _log(
+            "no writable lock path available; continuing without file lock "
+            f"(requested {self.requested_path})"
+        )
         return True
 
     def release(self) -> None:
@@ -1326,13 +1443,14 @@ def _lock_path() -> Path:
     override = os.environ.get("BALATRO_COSY_LOCK_PATH", "").strip()
     if override:
         return Path(override).expanduser()
-    base = os.environ.get("LOCALAPPDATA")
-    if base:
-        return Path(base) / "BalatroBot" / "feiyu_cosy_server.lock"
-    return Path.home() / ".local" / "share" / "BalatroBot" / "feiyu_cosy_server.lock"
+    try:
+        return resolve_runtime_dir() / "feiyu_cosy_server.lock"
+    except Exception:  # noqa: BLE001
+        return PROJECT_ROOT / ".balatro_runtime" / "feiyu_cosy_server.lock"
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_server_runtime_environment()
     try:
         settings = ServerSettings.from_env(argv)
     except Exception as exc:  # noqa: BLE001

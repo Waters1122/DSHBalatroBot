@@ -36,6 +36,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
+from balatro_runtime import configure_runtime_environment, resolve_runtime_dir
 from thought_log import (
     acquire_overlay_mutex,
     release_overlay_mutex,
@@ -262,12 +263,45 @@ def mascot_path_from_env(
 
 
 def overlay_state_path() -> Path:
-    """位置记忆文件（用户本地状态，不写入项目根目录）。"""
+    """位置记忆文件（优先工作区可写运行时目录，适配低完整性沙盒）。"""
 
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    if base:
-        return Path(base) / "BalatroBot" / "thought_overlay_state.json"
-    return Path.home() / ".local" / "share" / "BalatroBot" / "thought_overlay_state.json"
+    return resolve_runtime_dir() / "thought_overlay_state.json"
+
+
+def install_overlay_runtime_logging() -> tuple[Any, Path] | None:
+    """把悬浮窗自身 stderr 写入可写运行时目录的 thought_overlay.log。"""
+
+    try:
+        configure_runtime_environment()
+        log_path = resolve_runtime_dir() / "thought_overlay.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > 512 * 1024:
+            try:
+                log_path.unlink()
+            except OSError:
+                pass
+        stream = log_path.open("a", encoding="utf-8", buffering=1)
+        old_stream = sys.stderr
+        sys.stderr = stream
+        return old_stream, log_path
+    except Exception:
+        return None
+
+
+def restore_overlay_runtime_logging(saved: Any) -> None:
+    if not saved:
+        return
+    old_stream, _log_path = saved
+    stream = sys.stderr
+    sys.stderr = old_stream
+    try:
+        stream.flush()
+    except Exception:
+        pass
+    try:
+        stream.close()
+    except Exception:
+        pass
 
 
 def action_label(action: Any) -> tuple[str, str]:
@@ -2258,11 +2292,25 @@ class ThoughtOverlay(QWidget):
         warmup = getattr(self._tts, "warmup", None)
         if not callable(warmup):
             return
+        settings = getattr(self._tts, "settings", None)
+        enabled = getattr(self._tts, "enabled", None)
+        engine = getattr(self._tts, "resolved_engine", None) or getattr(
+            settings, "engine", None
+        )
+        try:
+            print(
+                f"[thought_overlay] TTS warmup requested enabled={enabled} "
+                f"engine={engine} log_path={self.log_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception:
+            pass
         try:
             warmup()
         except Exception as exc:  # noqa: BLE001 - 预热失败不影响界面
             print(
-                f"[thought_overlay] 语音预热失败：{exc}",
+                f"[thought_overlay] 语音预热失败：{type(exc).__name__}: {exc}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -3012,16 +3060,35 @@ def main(argv: list[str] | None = None) -> int:
         help="挂件 PNG 路径（默认 BALATRO_MASCOT_PATH 或 assets/whale_mascot.png；不存在时回退纯气泡）",
     )
     args = parser.parse_args(argv)
+    try:
+        configure_runtime_environment()
+    except Exception:
+        pass
 
     mutex = acquire_overlay_mutex()
     if mutex is None:
         return 0
 
+    saved_logging = install_overlay_runtime_logging()
     try:
+        print(
+            f"[thought_overlay] starting pid={os.getpid()} "
+            f"log_path={thought_log_path(args.log)}",
+            file=sys.stderr,
+            flush=True,
+        )
         app = QApplication.instance() or QApplication(sys.argv[:1])
         app.setApplicationName("BalatroBot Thought Overlay")
         overlay = ThoughtOverlay(
             app, thought_log_path(args.log), mascot=args.mascot
+        )
+        tts_settings = getattr(overlay._tts, "settings", None)
+        print(
+            f"[thought_overlay] overlay created tts_enabled="
+            f"{getattr(overlay._tts, 'enabled', None)} engine="
+            f"{getattr(overlay._tts, 'resolved_engine', None) or getattr(tts_settings, 'engine', None)}",
+            file=sys.stderr,
+            flush=True,
         )
         overlay.closed.connect(app.quit)
         overlay.show()
@@ -3034,6 +3101,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     finally:
         release_overlay_mutex(mutex)
+        restore_overlay_runtime_logging(saved_logging)
 
 
 if __name__ == "__main__":

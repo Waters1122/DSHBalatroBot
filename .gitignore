@@ -1,6 +1,7 @@
 # Virtual environment
 .venv/
 feiyu_cosyvoice/
+.balatro_runtime/
 
 # Python caches and build output
 __pycache__/

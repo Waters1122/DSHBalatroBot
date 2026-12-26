@@ -70,6 +70,11 @@ def overlay_env(
 
     monkeypatch.setattr(thought_log, "_auto_overlay_attempted", False)
     monkeypatch.setattr(thought_log, "_OVERLAY_LOG_HANDLES", [])
+    monkeypatch.setattr(
+        thought_log,
+        "resolve_runtime_dir",
+        lambda *args, **kwargs: tmp_path / "runtime",
+    )
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     monkeypatch.delenv("MOCK_MODE", raising=False)
     monkeypatch.delenv("BALATRO_AUTO_OVERLAY", raising=False)

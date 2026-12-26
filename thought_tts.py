@@ -141,6 +141,12 @@ class TTSSettings:
     feiyu_voice: str = DEFAULT_FEIYU_VOICE
     feiyu_style: str = DEFAULT_FEIYU_STYLE
 
+    @classmethod
+    def from_env(
+        cls, environ: Mapping[str, str] | None = None
+    ) -> "TTSSettings":
+        return load_settings(environ)
+
 
 @dataclass(eq=False)
 class _TTSJob:
@@ -202,7 +208,23 @@ class _JobSynthDone:
 
 
 def _log(message: str) -> None:
-    print(f"[thought_tts] {message}", file=sys.stderr, flush=True)
+    line = f"[thought_tts] {message}"
+    stream = sys.stderr
+    if stream is not None:
+        try:
+            print(line, file=stream, flush=True)
+            return
+        except Exception:
+            pass
+    try:
+        from balatro_runtime import resolve_runtime_dir
+
+        with (resolve_runtime_dir() / "thought_overlay.log").open(
+            "a", encoding="utf-8"
+        ) as handle:
+            handle.write(line + "\n")
+    except Exception:
+        pass
 
 
 def _env_text(env: Mapping[str, str], name: str, default: str) -> str:

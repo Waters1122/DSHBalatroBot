@@ -15,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from balatro_runtime import resolve_runtime_dir
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_LOG_FILENAME = "live_thoughts.jsonl"
@@ -45,16 +47,9 @@ def thought_log_path(path: str | os.PathLike[str] | None = None) -> Path:
 
 
 def overlay_log_path() -> Path:
-    """悬浮窗自动拉起时的 stderr 日志路径。"""
+    """悬浮窗自动拉起时的 stderr 日志路径（优先工作区可写运行时目录）。"""
 
-    raw = os.environ.get("LOCALAPPDATA", "").strip()
-    if raw:
-        base = Path(raw) / "BalatroBot"
-    elif os.name == "nt":
-        base = Path.home() / "AppData" / "Local" / "BalatroBot"
-    else:
-        base = Path.home() / ".local" / "share" / "BalatroBot"
-    return base / OVERLAY_LOG_FILENAME
+    return resolve_runtime_dir() / OVERLAY_LOG_FILENAME
 
 
 def _open_overlay_stderr() -> Any:

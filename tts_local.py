@@ -28,6 +28,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from urllib.parse import quote
 
+from balatro_runtime import (
+    configure_runtime_environment,
+    is_writable_dir,
+    resolve_runtime_dir,
+    runtime_tmp_dir,
+)
+
 try:  # pragma: no cover - 缺少可选依赖时延迟到实际使用时再报错
     import httpx
 except Exception:  # pragma: no cover
@@ -87,20 +94,31 @@ HF_MIRROR_BASE = (
 
 
 def _log(message: str) -> None:
-    print(f"[tts_local] {message}", file=sys.stderr, flush=True)
+    line = f"[tts_local] {message}"
+    stream = sys.stderr
+    if stream is not None:
+        try:
+            print(line, file=stream, flush=True)
+            return
+        except Exception:
+            pass
+    try:
+        with (resolve_runtime_dir() / "tts_local.log").open(
+            "a", encoding="utf-8"
+        ) as handle:
+            handle.write(line + "\n")
+    except Exception:
+        pass
 
 
 def cosyvoice_log_path() -> Path:
-    raw = os.environ.get("LOCALAPPDATA", "").strip()
-    base = Path(raw) if raw else (
-        Path.home() / "AppData" / "Local" if os.name == "nt"
-        else Path.home() / ".local" / "share"
-    )
-    return base / "BalatroBot" / "feiyu_cosy_server.log"
+    return resolve_runtime_dir() / "feiyu_cosy_server.log"
 
 
-def _open_cosyvoice_server_log(log_path: str | os.PathLike[str] | None = None) -> Any:
-    path = Path(log_path).expanduser() if log_path else cosyvoice_log_path()
+_last_cosy_server_log_path: Path | None = None
+
+
+def _append_cosy_log_file(path: Path) -> Any | None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > COSYVOICE_SERVER_LOG_MAX_BYTES:
@@ -111,9 +129,52 @@ def _open_cosyvoice_server_log(log_path: str | os.PathLike[str] | None = None) -
         stream = path.open("ab")
         _COSY_SERVER_LOG_HANDLES.append(stream)
         return stream
-    except Exception as exc:  # noqa: BLE001
-        _log(f"打开 CosyVoice 服务日志失败，回退 DEVNULL：{exc}")
-        return subprocess.DEVNULL
+    except Exception:
+        return None
+
+
+def _open_cosyvoice_server_log(log_path: str | os.PathLike[str] | None = None) -> Any:
+    global _last_cosy_server_log_path
+    candidates: list[Path] = []
+    if log_path:
+        candidates.append(Path(log_path).expanduser())
+    try:
+        candidates.append(cosyvoice_log_path())
+    except Exception:
+        pass
+    try:
+        local_base = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_base:
+            candidates.append(
+                Path(local_base) / "BalatroBot" / "feiyu_cosy_server.log"
+            )
+    except Exception:
+        pass
+    try:
+        candidates.append(
+            Path(tempfile.gettempdir()) / "BalatroBot" / "feiyu_cosy_server.log"
+        )
+    except Exception:
+        pass
+    seen: set[str] = set()
+    errors: list[str] = []
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen:
+            continue
+        seen.add(key)
+        stream = _append_cosy_log_file(candidate)
+        if stream is not None:
+            _last_cosy_server_log_path = candidate
+            if candidate != candidates[0]:
+                _log(f"CosyVoice 服务日志回退写入：{candidate}")
+            return stream
+        errors.append(str(candidate))
+    _log(
+        "打开 CosyVoice 服务日志失败，回退 DEVNULL："
+        + "; ".join(errors[:3])
+    )
+    return subprocess.DEVNULL
 
 
 def _cosyvoice_default_url() -> str:
@@ -1088,6 +1149,17 @@ class CosyVoiceLocalBackend:
             )
         log_handle = _open_cosyvoice_server_log(self._log_path)
         env = os.environ.copy()
+        runtime_info = configure_runtime_environment(
+            env, repo_root=self.project_root
+        )
+        if not env.get("BALATRO_COSY_LOCK_PATH", "").strip():
+            runtime_dir = Path(
+                runtime_info.get("runtime_dir")
+                or (self.project_root / ".balatro_runtime")
+            )
+            env["BALATRO_COSY_LOCK_PATH"] = str(
+                runtime_dir / "feiyu_cosy_server.lock"
+            )
         env["BALATRO_COSY_STYLE"] = self.style
         env["BALATRO_COSY_SPEED"] = str(self.speed)
         try:
@@ -1785,7 +1857,45 @@ class SapiFallbackBackend:
             else os.environ.get("BALATRO_SAPI_VOICE", "Microsoft Huihui")
         )
 
+    @staticmethod
+    def _prepare_runtime_temp() -> Path:
+        """把 SAPI 临时 WAV 与 win32com gen_py 缓存切到可写运行时目录。"""
+
+        try:
+            tmp_dir = runtime_tmp_dir()
+        except Exception:
+            tmp_dir = Path(tempfile.gettempdir()) / "BalatroBot" / "tmp"
+            try:
+                tmp_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+        try:
+            os.environ["TEMP"] = str(tmp_dir)
+            os.environ["TMP"] = str(tmp_dir)
+            os.environ["TMPDIR"] = str(tmp_dir)
+        except Exception:
+            pass
+        try:
+            import win32com  # type: ignore[import-not-found]
+
+            target = tmp_dir / "gen_py"
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
+            win32com.__gen_path__ = str(target)
+            gen_module = sys.modules.get("win32com.gen_py")
+            if gen_module is not None:
+                try:
+                    gen_module.__path__ = [str(target)]  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return tmp_dir
+
     def _dispatch(self) -> tuple[Any, Any]:
+        self._prepare_runtime_temp()
         import win32com.client  # type: ignore[import-not-found]
 
         try:
@@ -1854,7 +1964,10 @@ class SapiFallbackBackend:
             import win32com.client  # type: ignore[import-not-found]
 
             self._select_voice(voice)
-            fd, tmp_path = tempfile.mkstemp(prefix="balatro_sapi_", suffix=".wav")
+            tmp_dir = self._prepare_runtime_temp()
+            fd, tmp_path = tempfile.mkstemp(
+                prefix="balatro_sapi_", suffix=".wav", dir=str(tmp_dir)
+            )
             os.close(fd)
             stream = win32com.client.Dispatch("SAPI.SpFileStream")
             stream.Open(tmp_path, 3, False)
@@ -2036,6 +2149,7 @@ __all__ = [
     "WinMMWaveOutPlayer",
     "declare_winmm",
     "download_dafeiyu_model",
+    "configure_runtime_environment",
     "cosyvoice_assets_ready",
     "cosyvoice_auto_available",
     "cosyvoice_log_path",
@@ -2043,6 +2157,9 @@ __all__ = [
     "model_dir_path",
     "normalize_balatro_speech",
     "parse_wav_pcm16",
+    "resolve_runtime_dir",
+    "runtime_cache_dir",
+    "runtime_tmp_dir",
     "split_clauses",
     "verify_dafeiyu_model",
     "verify_dafeiyu_model_details",
